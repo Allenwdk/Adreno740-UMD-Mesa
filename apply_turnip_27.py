@@ -1,0 +1,3275 @@
+#!/usr/bin/env python3
+"""
+Apply Adreno 740 Windows/WDDM/MSM Turnip Vulkan 1.4 ICD overlay patches to
+upstream Mesa 27.0.0-devel (pinned to commit 3b45ed48e81f5237e66199add1d4aaa25150e270).
+
+Usage:
+  cp -a umd/mesa_overlay/overlay/src/freedreno/drm/wddm <mesa_dir>/src/freedreno/drm/
+  python3 umd/mesa_overlay/apply_turnip_27.py <mesa_dir>
+
+This script is strictly idempotent: running it multiple times on the same tree
+succeeds cleanly without duplicating edits.
+"""
+import pathlib
+import sys
+
+
+def replace_once(path: pathlib.Path, old: str, new: str, label: str) -> None:
+    if not path.is_file():
+        raise SystemExit(f"FAIL: missing file {path} ({label})")
+    text = path.read_text(encoding="utf-8")
+    if new in text:
+        print(f"[already] {label}")
+        return
+    if old not in text:
+        raise SystemExit(f"FAIL: anchor not found in {path} for: {label}")
+    count = text.count(old)
+    if count != 1:
+        raise SystemExit(
+            f"FAIL: anchor matched {count} times (expected 1) in {path} for: {label}"
+        )
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    print(f"[OK] {label}")
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: apply_turnip_27.py <mesa_root>")
+    root = pathlib.Path(sys.argv[1]).resolve()
+    if not (root / "meson.build").is_file():
+        raise SystemExit(f"FAIL: {root} does not look like a Mesa source tree")
+
+    # =========================================================================
+    # 1. Root meson.build: FD_WDDM pre_args + Windows Shader Cache enablement
+    # =========================================================================
+    root_meson = root / "meson.build"
+    replace_once(
+        root_meson,
+        "with_shader_cache = get_option('shader-cache') \\\n"
+        "  .require(host_machine.system() != 'windows', error_message : 'Shader Cache does not currently work on Windows') \\\n"
+        "  .allowed()\n",
+        "with_shader_cache = get_option('shader-cache').allowed()\n",
+        "meson.build: allow Mesa shader-cache on Windows",
+    )
+    replace_once(
+        root_meson,
+        "elif with_shader_cache\n"
+        "  error('Shader Cache requires compression')\n"
+        "endif\n",
+        "elif with_shader_cache and host_machine.system() != 'windows'\n"
+        "  error('Shader Cache requires compression')\n"
+        "endif\n",
+        "meson.build: allow uncompressed CRC32-verified shader cache on Windows",
+    )
+    replace_once(
+        root_meson,
+        "add_project_arguments(pre_args, language : ['c', 'cpp'])\n",
+        "if (with_gallium_freedreno or with_freedreno_vk) and host_machine.system() == 'windows'\n"
+        "  _wddm_dir = join_paths(meson.current_source_dir(), 'src/freedreno/drm/wddm')\n"
+        "  pre_args += [\n"
+        "    '-I' + join_paths(_wddm_dir, 'include'),\n"
+        "    '-I' + _wddm_dir,\n"
+        "    '-include' + join_paths(_wddm_dir, 'fd_wddm_compat.h'),\n"
+        "    '-DFD_WDDM',\n"
+        "  ]\n"
+        "endif\n"
+        "add_project_arguments(pre_args, language : ['c', 'cpp'])\n",
+        "meson.build: inject FD_WDDM include/compat pre_args on Windows",
+    )
+
+    # =========================================================================
+    # 2. src/util/meson.build & src/vulkan/runtime/meson.build:
+    #    - EL0 safety: NEVER compile cache_ops_aarch64.c (or x86 clflush) on Windows
+    #    - Compile u_sync_provider.c & vk_drm_syncobj.c on Windows Turnip
+    # =========================================================================
+    util_meson = root / "src/util/meson.build"
+    replace_once(
+        util_meson,
+        "if host_machine.cpu_family() == 'aarch64' and cc.get_id() != 'msvc'\n"
+        "  files_mesa_util += files('cache_ops_aarch64.c')\n"
+        "elif host_machine.cpu_family() in ['x86', 'x86_64'] and cc.get_id() != 'msvc'\n",
+        "if host_machine.cpu_family() == 'aarch64' and cc.get_id() != 'msvc' and host_machine.system() != 'windows'\n"
+        "  files_mesa_util += files('cache_ops_aarch64.c')\n"
+        "elif host_machine.cpu_family() in ['x86', 'x86_64'] and cc.get_id() != 'msvc' and host_machine.system() != 'windows'\n",
+        "src/util/meson.build: force cache_ops_null.c on Windows (prevents illegal ARM64 EL0 CTR_EL0/dc cvac traps)",
+    )
+    replace_once(
+        util_meson,
+        "if dep_libdrm.found()\n"
+        "  files_mesa_util += files('u_sync_provider.c', 'u_sync_provider.h')\n"
+        "  deps_for_libmesa_util += dep_libdrm\n"
+        "endif\n",
+        "if dep_libdrm.found() or (host_machine.system() == 'windows' and with_freedreno_vk)\n"
+        "  files_mesa_util += files('u_sync_provider.c', 'u_sync_provider.h')\n"
+        "  deps_for_libmesa_util += dep_libdrm\n"
+        "endif\n",
+        "src/util/meson.build: build u_sync_provider.c for Windows Turnip WDDM syncobjs",
+    )
+
+    vk_rt_meson = root / "src/vulkan/runtime/meson.build"
+    replace_once(
+        vk_rt_meson,
+        "if dep_libdrm.found()\n"
+        "  vulkan_lite_runtime_files += files('vk_drm_syncobj.c')\n"
+        "  vulkan_lite_runtime_deps += dep_libdrm\n"
+        "endif\n",
+        "if dep_libdrm.found() or (host_machine.system() == 'windows' and with_freedreno_vk)\n"
+        "  vulkan_lite_runtime_files += files('vk_drm_syncobj.c')\n"
+        "  vulkan_lite_runtime_deps += dep_libdrm\n"
+        "endif\n",
+        "src/vulkan/runtime/meson.build: build vk_drm_syncobj.c for Windows Turnip WDDM syncobjs",
+    )
+
+    # =========================================================================
+    # 3. src/freedreno/vulkan/meson.build:
+    #    - Enable Win32 WSI + VK_USE_PLATFORM_WIN32_KHR
+    #    - Compile fd_wddm.c directly into libvulkan_freedreno
+    #    - Export Vulkan ICD entrypoints via vulkan_api_def + no lib prefix on Windows
+    # =========================================================================
+    tu_meson = root / "src/freedreno/vulkan/meson.build"
+    replace_once(
+        tu_meson,
+        "if system_has_kms_drm and not with_platform_android\n"
+        "  tu_wsi = true\n"
+        "endif\n",
+        "if system_has_kms_drm and not with_platform_android\n"
+        "  tu_wsi = true\n"
+        "endif\n\n"
+        "if with_platform_windows\n"
+        "  tu_wsi = true\n"
+        "  tu_flags += '-DVK_USE_PLATFORM_WIN32_KHR'\n"
+        "  libtu_files += files('../drm/wddm/fd_wddm.c')\n"
+        "  tu_deps += [\n"
+        "    dep_ws2_32,\n"
+        "    cc.find_library('gdi32'),\n"
+        "    cc.find_library('ole32'),\n"
+        "  ]\n"
+        "endif\n",
+        "src/freedreno/vulkan/meson.build: wire Win32 WSI, fd_wddm.c, and Windows libs",
+    )
+    replace_once(
+        tu_meson,
+        "  gnu_symbol_visibility : 'hidden',\n"
+        "  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],\n"
+        "  link_depends : vulkan_icd_link_depends,\n"
+        "  install : true,\n",
+        "  gnu_symbol_visibility : 'hidden',\n"
+        "  vs_module_defs : with_platform_windows ? vulkan_api_def : [],\n"
+        "  name_prefix : with_platform_windows ? '' : [],\n"
+        "  link_args : with_platform_windows ? [vulkan_icd_link_args, ld_args_bsymbolic] : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],\n"
+        "  link_depends : vulkan_icd_link_depends,\n"
+        "  install : true,\n",
+        "src/freedreno/vulkan/meson.build: export ICD via vulkan_api_def and emit vulkan_freedreno.dll",
+    )
+
+    # =========================================================================
+    # 4. src/util/ Windows / ARM64X / EL0 / libdrm / sync / regex / barrier fixes
+    # =========================================================================
+
+    # 4a. src/util/libdrm.h: expose real <xf86drm.h> under FD_WDDM
+    # Prevents Clang from seeing inline stub drmGetVersion()->NULL and DCEing tu_enumerate_devices()!
+    replace_once(
+        root / "src/util/libdrm.h",
+        "#ifdef HAVE_LIBDRM\n",
+        "#if defined(HAVE_LIBDRM) || defined(FD_WDDM)\n",
+        "src/util/libdrm.h: expose real <xf86drm.h> under FD_WDDM",
+    )
+
+    # 4b. src/util/u_sync_provider.h: expose real util_sync_provider_drm() under FD_WDDM
+    replace_once(
+        root / "src/util/u_sync_provider.h",
+        "#if HAVE_LIBDRM\n"
+        "struct util_sync_provider * util_sync_provider_drm(int drm_fd);\n",
+        "#if HAVE_LIBDRM || defined(FD_WDDM)\n"
+        "struct util_sync_provider * util_sync_provider_drm(int drm_fd);\n",
+        "src/util/u_sync_provider.h: declare real util_sync_provider_drm under FD_WDDM",
+    )
+
+    # 4c. src/util/os_mman.h: allow FD_WDDM shim <sys/mman.h> on Windows
+    os_mman_h = root / "src/util/os_mman.h"
+    replace_once(
+        os_mman_h,
+        "#if DETECT_OS_POSIX\n"
+        "#  include <sys/mman.h>\n",
+        "#if DETECT_OS_POSIX || defined(FD_WDDM)\n"
+        "#  include <sys/mman.h>\n",
+        "src/util/os_mman.h: allow <sys/mman.h> shim under FD_WDDM",
+    )
+    replace_once(
+        os_mman_h,
+        "   /* Copied from configure code generated by AC_SYS_LARGEFILE */\n"
+        "#define LARGE_OFF_T ((((off_t) 1 << 31) << 31) - 1 + \\\n"
+        "                     (((off_t) 1 << 31) << 31))\n"
+        "   static_assert(LARGE_OFF_T % 2147483629 == 721 &&\n"
+        "                 LARGE_OFF_T % 2147483647 == 1, \"\");\n"
+        "#undef LARGE_OFF_T\n",
+        "#ifndef FD_WDDM\n"
+        "   /* Copied from configure code generated by AC_SYS_LARGEFILE */\n"
+        "#define LARGE_OFF_T ((((off_t) 1 << 31) << 31) - 1 + \\\n"
+        "                     (((off_t) 1 << 31) << 31))\n"
+        "   static_assert(LARGE_OFF_T % 2147483629 == 721 &&\n"
+        "                 LARGE_OFF_T % 2147483647 == 1, \"\");\n"
+        "#undef LARGE_OFF_T\n"
+        "#endif\n",
+        "src/util/os_mman.h: skip 32-bit Windows off_t static_assert under FD_WDDM",
+    )
+
+    # 4d. src/util/strndup.{h,c}: guard against macro collision with fd_wddm_compat.h
+    replace_once(
+        root / "src/util/strndup.h",
+        "#if defined(_WIN32)\n",
+        "#if defined(_WIN32) && !defined(strndup)\n",
+        "src/util/strndup.h: guard when strndup macro is defined by fd_wddm_compat.h",
+    )
+    replace_once(
+        root / "src/util/strndup.c",
+        "#if defined(_WIN32)\n",
+        "#if defined(_WIN32) && !defined(strndup)\n",
+        "src/util/strndup.c: guard when strndup macro is defined by fd_wddm_compat.h",
+    )
+
+    # 4e. src/util/cache_ops.h: disable cache ops on Windows (ARM64 EL0 trap protection)
+    replace_once(
+        root / "src/util/cache_ops.h",
+        "#if defined(_MSC_VER)\n"
+        "   return false;\n"
+        "#endif\n",
+        "#if defined(_MSC_VER) || DETECT_OS_WINDOWS\n"
+        "   return false;\n"
+        "#endif\n",
+        "src/util/cache_ops.h: return false for util_has_cache_ops() on Windows",
+    )
+
+    # 4f. src/util/detect_arch.h:
+    # On llvm-mingw -marm64x, ARM64EC defines BOTH __x86_64__ and _M_ARM64EC!
+    det_arch = root / "src/util/detect_arch.h"
+    replace_once(
+        det_arch,
+        "#if defined(__x86_64__) /* gcc */ || \\\n"
+        "    ((defined(_M_X64) || defined(_M_AMD64)) && !defined(_M_ARM64EC)) /* msvc */ || \\\n"
+        "    defined(__x86_64) /* Sun cc */\n"
+        "#define DETECT_ARCH_X86_64 1\n"
+        "#endif\n",
+        "#if !defined(_M_ARM64EC) && !defined(__arm64ec__) && ( \\\n"
+        "    defined(__x86_64__) /* gcc */ || \\\n"
+        "    defined(_M_X64) || defined(_M_AMD64) /* msvc */ || \\\n"
+        "    defined(__x86_64) /* Sun cc */)\n"
+        "#define DETECT_ARCH_X86_64 1\n"
+        "#endif\n",
+        "src/util/detect_arch.h: exclude ARM64EC from DETECT_ARCH_X86_64 (llvm-mingw -marm64x)",
+    )
+    replace_once(
+        det_arch,
+        "#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)\n"
+        "#define DETECT_ARCH_AARCH64 1\n"
+        "#endif\n\n"
+        "#if defined(_M_ARM64EC)\n"
+        "#define DETECT_ARCH_ARM64EC 1\n"
+        "#endif\n",
+        "#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "#define DETECT_ARCH_AARCH64 1\n"
+        "#endif\n\n"
+        "#if defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "#define DETECT_ARCH_ARM64EC 1\n"
+        "#endif\n",
+        "src/util/detect_arch.h: recognize __arm64ec__ as AARCH64/ARM64EC",
+    )
+
+    # 4g. src/util/blake3/blake3_impl.h: guard __arm64ec__ on ARM64X
+    blake3_h = root / "src/util/blake3/blake3_impl.h"
+    replace_once(
+        blake3_h,
+        "#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)\n"
+        "#define IS_X86\n"
+        "#define IS_X86_64\n"
+        "#endif\n",
+        "#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)\n"
+        "#define IS_X86\n"
+        "#define IS_X86_64\n"
+        "#endif\n",
+        "src/util/blake3/blake3_impl.h: exclude __arm64ec__ from IS_X86_64",
+    )
+    replace_once(
+        blake3_h,
+        "#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)\n"
+        "#define IS_AARCH64\n"
+        "#endif\n",
+        "#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "#define IS_AARCH64\n"
+        "#endif\n",
+        "src/util/blake3/blake3_impl.h: include __arm64ec__ in IS_AARCH64",
+    )
+
+    # 4h. src/util/u_thread.c: fix Windows util_barrier_wait serial return
+    replace_once(
+        root / "src/util/u_thread.c",
+        "bool util_barrier_wait(util_barrier *barrier)\n"
+        "{\n"
+        "   mtx_lock(&barrier->mutex);\n\n"
+        "   assert(barrier->waiters < barrier->count);\n"
+        "   barrier->waiters++;\n\n"
+        "   if (barrier->waiters < barrier->count) {\n"
+        "      uint64_t sequence = barrier->sequence;\n\n"
+        "      do {\n"
+        "         cnd_wait(&barrier->condvar, &barrier->mutex);\n"
+        "      } while (sequence == barrier->sequence);\n"
+        "   } else {\n"
+        "      barrier->waiters = 0;\n"
+        "      barrier->sequence++;\n"
+        "      cnd_broadcast(&barrier->condvar);\n"
+        "   }\n\n"
+        "   mtx_unlock(&barrier->mutex);\n\n"
+        "   return true;\n"
+        "}\n",
+        "bool util_barrier_wait(util_barrier *barrier)\n"
+        "{\n"
+        "   bool serial = false;\n"
+        "   mtx_lock(&barrier->mutex);\n\n"
+        "   assert(barrier->waiters < barrier->count);\n"
+        "   barrier->waiters++;\n\n"
+        "   if (barrier->waiters < barrier->count) {\n"
+        "      uint64_t sequence = barrier->sequence;\n\n"
+        "      do {\n"
+        "         cnd_wait(&barrier->condvar, &barrier->mutex);\n"
+        "      } while (sequence == barrier->sequence);\n"
+        "   } else {\n"
+        "      barrier->waiters = 0;\n"
+        "      barrier->sequence++;\n"
+        "      serial = true;\n"
+        "      cnd_broadcast(&barrier->condvar);\n"
+        "   }\n\n"
+        "   mtx_unlock(&barrier->mutex);\n\n"
+        "   return serial;\n"
+        "}\n",
+        "src/util/u_thread.c: return true only for serial thread in Windows util_barrier_wait",
+    )
+
+    # 4i. src/util/xmlconfig.c:
+    # Implement literal '|'-separated substring matching under NO_REGEX so
+    # built-in drirc rules like "DXVK|vkd3d" actually activate on Windows!
+    replace_once(
+        root / "src/util/xmlconfig.c",
+        "#ifdef NO_REGEX\n"
+        "typedef int regex_t;\n"
+        "#define REG_EXTENDED 0\n"
+        "#define REG_NOSUB 0\n"
+        "#define REG_NOMATCH 1\n"
+        "static inline int regcomp(regex_t *r, const char *s, int f) { return 0; }\n"
+        "static inline int regexec(regex_t *r, const char *s, int n, void *p, int f) { return REG_NOMATCH; }\n"
+        "static inline void regfree(regex_t* r) {}\n"
+        "#else\n",
+        "#ifdef NO_REGEX\n"
+        "typedef struct {\n"
+        "   char *pattern;\n"
+        "} regex_t;\n"
+        "#define REG_EXTENDED 0\n"
+        "#define REG_NOSUB 0\n"
+        "#define REG_NOMATCH 1\n"
+        "static inline int\n"
+        "regcomp(regex_t *r, const char *s, int f)\n"
+        "{\n"
+        "   (void)f;\n"
+        "   if (!r || !s || !*s)\n"
+        "      return REG_NOMATCH;\n"
+        "   /* Only literal '|'-separated alternatives (e.g. \"DXVK|vkd3d\") are supported\n"
+        "    * without a regex engine; reject ERE metacharacters cleanly.\n"
+        "    */\n"
+        "   if (strpbrk(s, \".^$[]()\\\\*+?{}\") != NULL) {\n"
+        "      r->pattern = NULL;\n"
+        "      return REG_NOMATCH;\n"
+        "   }\n"
+        "   r->pattern = strdup(s);\n"
+        "   return r->pattern ? 0 : REG_NOMATCH;\n"
+        "}\n"
+        "static inline int\n"
+        "regexec(const regex_t *r, const char *s, size_t n, void *p, int f)\n"
+        "{\n"
+        "   (void)n;\n"
+        "   (void)p;\n"
+        "   (void)f;\n"
+        "   if (!r || !r->pattern || !s)\n"
+        "      return REG_NOMATCH;\n"
+        "   const char *tok = r->pattern;\n"
+        "   while (1) {\n"
+        "      const char *sep = strchr(tok, '|');\n"
+        "      size_t len = sep ? (size_t)(sep - tok) : strlen(tok);\n"
+        "      if (len > 0) {\n"
+        "         for (const char *cur = s; *cur; cur++) {\n"
+        "            if (strncmp(cur, tok, len) == 0)\n"
+        "               return 0;\n"
+        "         }\n"
+        "      }\n"
+        "      if (!sep)\n"
+        "         break;\n"
+        "      tok = sep + 1;\n"
+        "   }\n"
+        "   return REG_NOMATCH;\n"
+        "}\n"
+        "static inline void\n"
+        "regfree(regex_t *r)\n"
+        "{\n"
+        "   if (r) {\n"
+        "      free(r->pattern);\n"
+        "      r->pattern = NULL;\n"
+        "   }\n"
+        "}\n"
+        "#else\n",
+        "src/util/xmlconfig.c: implement literal '|'-separated substring matcher under NO_REGEX",
+    )
+
+    # =========================================================================
+    # 5. Persistent Atomic CRC32-Verified Windows Disk Shader Cache (Mesa 27.0)
+    #    (%LOCALAPPDATA%\Adreno740\shader_cache, BLAKE3 32-byte keys)
+    # =========================================================================
+    replace_once(
+        root / "src/util/compress.h",
+        "#ifdef HAVE_COMPRESSION\n\n"
+        "#include <stdbool.h>\n"
+        "#include <inttypes.h>\n",
+        "#if defined(HAVE_COMPRESSION) || defined(_WIN32)\n\n"
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <inttypes.h>\n",
+        "src/util/compress.h: declare passthrough compression helpers on Windows",
+    )
+    compress_c = root / "src/util/compress.c"
+    replace_once(
+        compress_c,
+        "   /* clean up and return */\n"
+        "   (void)inflateEnd(&strm);\n"
+        "   return true;\n"
+        "#else\n"
+        "   STATIC_ASSERT(false);\n"
+        "#endif\n"
+        "}\n\n"
+        "#endif\n",
+        "   /* clean up and return */\n"
+        "   (void)inflateEnd(&strm);\n"
+        "   return true;\n"
+        "#else\n"
+        "   STATIC_ASSERT(false);\n"
+        "#endif\n"
+        "}\n\n"
+        "#elif defined(_WIN32)\n"
+        "#include <string.h>\n"
+        "#include \"util/compress.h\"\n"
+        "size_t\n"
+        "util_compress_max_compressed_len(size_t in_data_size)\n"
+        "{\n"
+        "   return in_data_size;\n"
+        "}\n"
+        "size_t\n"
+        "util_compress_deflate(const uint8_t *in_data, size_t in_data_size,\n"
+        "                      uint8_t *out_data, size_t out_buff_size)\n"
+        "{\n"
+        "   if (out_buff_size < in_data_size)\n"
+        "      return 0;\n"
+        "   memcpy(out_data, in_data, in_data_size);\n"
+        "   return in_data_size;\n"
+        "}\n"
+        "bool\n"
+        "util_compress_inflate(const uint8_t *in_data, size_t in_data_size,\n"
+        "                      uint8_t *out_data, size_t out_data_size)\n"
+        "{\n"
+        "   if (in_data_size != out_data_size)\n"
+        "      return false;\n"
+        "   memcpy(out_data, in_data, out_data_size);\n"
+        "   return true;\n"
+        "}\n"
+        "#endif\n",
+        "src/util/compress.c: add uncompressed passthrough for Windows shader cache",
+    )
+
+    dc_c = root / "src/util/disk_cache.c"
+    replace_once(
+        dc_c,
+        "#include <ctype.h>\n"
+        "#include <ftw.h>\n"
+        "#include <string.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <stdio.h>\n"
+        "#include <sys/file.h>\n"
+        "#include <sys/types.h>\n"
+        "#include <sys/stat.h>\n"
+        "#include <sys/mman.h>\n"
+        "#include <fcntl.h>\n"
+        "#include <errno.h>\n"
+        "#include <dirent.h>\n"
+        "#include <inttypes.h>\n",
+        "#include <ctype.h>\n"
+        "#include <string.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <stdio.h>\n"
+        "#include <sys/types.h>\n"
+        "#include <sys/stat.h>\n"
+        "#include <fcntl.h>\n"
+        "#include <errno.h>\n"
+        "#include <inttypes.h>\n"
+        "#ifndef _WIN32\n"
+        "#include <ftw.h>\n"
+        "#include <sys/file.h>\n"
+        "#include <sys/mman.h>\n"
+        "#include <dirent.h>\n"
+        "#endif\n",
+        "src/util/disk_cache.c: guard POSIX-only headers on Windows",
+    )
+    replace_once(
+        dc_c,
+        "   if (debug_get_bool_option(\"MESA_DISK_CACHE_SINGLE_FILE\", false)) {\n"
+        "      cache_type = DISK_CACHE_SINGLE_FILE;\n"
+        "   } else if (debug_get_bool_option(\"MESA_DISK_CACHE_DATABASE\", false)) {\n"
+        "      cache_type = DISK_CACHE_DATABASE;\n"
+        "      /* Since switching the default cache to <mesa_shader_cache_db>, remove the\n"
+        "       * old cache folder if it hasn't been modified for more than 7 days.\n"
+        "       */\n"
+        "      if (!os_get_option(\"MESA_SHADER_CACHE_DIR\") && !os_get_option(\"MESA_GLSL_CACHE_DIR\") &&\n"
+        "          disk_cache_enabled())\n"
+        "         disk_cache_delete_old_cache();\n"
+        "   } else if (debug_get_bool_option(\"MESA_DISK_CACHE_MULTI_FILE\", true)) {\n"
+        "      cache_type = DISK_CACHE_MULTI_FILE;\n"
+        "   } else {\n"
+        "      return NULL;\n"
+        "   }\n",
+        "#if DETECT_OS_WINDOWS\n"
+        "   cache_type = DISK_CACHE_MULTI_FILE;\n"
+        "#else\n"
+        "   if (debug_get_bool_option(\"MESA_DISK_CACHE_SINGLE_FILE\", false)) {\n"
+        "      cache_type = DISK_CACHE_SINGLE_FILE;\n"
+        "   } else if (debug_get_bool_option(\"MESA_DISK_CACHE_DATABASE\", false)) {\n"
+        "      cache_type = DISK_CACHE_DATABASE;\n"
+        "      /* Since switching the default cache to <mesa_shader_cache_db>, remove the\n"
+        "       * old cache folder if it hasn't been modified for more than 7 days.\n"
+        "       */\n"
+        "      if (!os_get_option(\"MESA_SHADER_CACHE_DIR\") && !os_get_option(\"MESA_GLSL_CACHE_DIR\") &&\n"
+        "          disk_cache_enabled())\n"
+        "         disk_cache_delete_old_cache();\n"
+        "   } else if (debug_get_bool_option(\"MESA_DISK_CACHE_MULTI_FILE\", true)) {\n"
+        "      cache_type = DISK_CACHE_MULTI_FILE;\n"
+        "   } else {\n"
+        "      return NULL;\n"
+        "   }\n"
+        "#endif\n",
+        "src/util/disk_cache.c: default to DISK_CACHE_MULTI_FILE on Windows",
+    )
+
+    dc_os_h = root / "src/util/disk_cache_os.h"
+    replace_once(
+        dc_os_h,
+        "#if DETECT_OS_WINDOWS\n\n"
+        "/* TODO: implement disk cache support on windows */\n\n"
+        "#else\n",
+        "#if 0\n\n"
+        "#else\n",
+        "src/util/disk_cache_os.h: expose disk_cache_os declarations on Windows",
+    )
+    replace_once(
+        dc_os_h,
+        "   /* A pointer to the mmapped index file within the cache directory. */\n"
+        "   uint8_t *index_mmap;\n"
+        "   uint8_t *index_reserve;\n"
+        "   size_t index_reserve_size;\n",
+        "   /* A pointer to the mmapped index file within the cache directory. */\n"
+        "   uint8_t *index_mmap;\n"
+        "   uint8_t *index_reserve;\n"
+        "   size_t index_reserve_size;\n"
+        "#if DETECT_OS_WINDOWS\n"
+        "   void *index_file_handle;\n"
+        "   void *index_map_handle;\n"
+        "#endif\n",
+        "src/util/disk_cache_os.h: add Win32 index file-mapping handles to struct disk_cache",
+    )
+
+    dc_os_c = root / "src/util/disk_cache_os.c"
+    replace_once(
+        dc_os_c,
+        "   HANDLE mod_as_file = CreateFileW(\n"
+        "        filename,\n"
+        "        GENERIC_READ,\n"
+        "        FILE_SHARE_READ,\n",
+        "   HANDLE mod_as_file = CreateFileW(\n"
+        "        filename,\n"
+        "        GENERIC_READ,\n"
+        "        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,\n",
+        "src/util/disk_cache_os.c: allow shared read/write/delete when reading DLL timestamp",
+    )
+    replace_once(
+        dc_os_c,
+        "#if DETECT_OS_WINDOWS\n"
+        "/* TODO: implement disk cache support on windows */\n",
+        "#if DETECT_OS_WINDOWS\n"
+        "#include <stdio.h>\n"
+        "#include \"util/hex.h\"\n"
+        "#include \"util/os_misc.h\"\n"
+        "#include \"util/ralloc.h\"\n"
+        "#include \"util/u_atomic.h\"\n"
+        "#include \"util/rand_xor.h\"\n\n"
+        "#define A740_DC_MAGIC 0x30343741u /* 'A740' */\n"
+        "struct win_dc_hdr {\n"
+        "   uint32_t magic;\n"
+        "   uint32_t crc32;\n"
+        "   uint32_t data_size;\n"
+        "   uint32_t driver_blob_size;\n"
+        "};\n\n"
+        "static bool\n"
+        "win_mkdir_parents(const char *path)\n"
+        "{\n"
+        "   if (!path || !path[0]) return false;\n"
+        "   char *tmp = strdup(path);\n"
+        "   if (!tmp) return false;\n"
+        "   for (char *p = tmp; *p; p++) {\n"
+        "      if (*p == '/') *p = '\\\\';\n"
+        "   }\n"
+        "   for (char *p = tmp + 1; *p; p++) {\n"
+        "      if (*p == '\\\\') {\n"
+        "         if (p > tmp && *(p - 1) == ':') continue;\n"
+        "         *p = '\\0';\n"
+        "         CreateDirectoryA(tmp, NULL);\n"
+        "         *p = '\\\\';\n"
+        "      }\n"
+        "   }\n"
+        "   CreateDirectoryA(tmp, NULL);\n"
+        "   DWORD attrs = GetFileAttributesA(tmp);\n"
+        "   free(tmp);\n"
+        "   return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);\n"
+        "}\n\n"
+        "bool\n"
+        "disk_cache_enabled(void)\n"
+        "{\n"
+        "   if (debug_get_bool_option(\"MESA_SHADER_CACHE_DISABLE\", false) ||\n"
+        "       debug_get_bool_option(\"MESA_GLSL_CACHE_DISABLE\", false))\n"
+        "      return false;\n"
+        "   return true;\n"
+        "}\n\n"
+        "const char *\n"
+        "disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,\n"
+        "                              const char *driver_id,\n"
+        "                              const char *cache_dir_name_custom,\n"
+        "                              enum disk_cache_type cache_type,\n"
+        "                              bool mkdir)\n"
+        "{\n"
+        "   (void)driver_id; (void)cache_dir_name_custom; (void)cache_type;\n"
+        "   const char *leaf = (gpu_name && strcmp(gpu_name, \"zink\") == 0) ? \"opengl\" : \"vulkan\";\n"
+        "   char base[MAX_PATH];\n"
+        "   const char *env = os_get_option(\"MESA_SHADER_CACHE_DIR\");\n"
+        "   if (!env || !env[0]) env = os_get_option(\"MESA_GLSL_CACHE_DIR\");\n"
+        "   if (env && env[0]) {\n"
+        "      snprintf(base, sizeof(base), \"%s\", env);\n"
+        "      if (mkdir && !win_mkdir_parents(base))\n"
+        "         return NULL;\n"
+        "      return ralloc_strdup(mem_ctx, base);\n"
+        "   }\n"
+        "   const char *roots[3];\n"
+        "   char r0[MAX_PATH] = {0}, r1[MAX_PATH] = {0}, r2[MAX_PATH] = {0};\n"
+        "   DWORD n0 = GetEnvironmentVariableA(\"LOCALAPPDATA\", r0, sizeof(r0) - 48);\n"
+        "   DWORD n1 = GetTempPathA(sizeof(r1) - 48, r1);\n"
+        "   DWORD n2 = GetEnvironmentVariableA(\"ProgramData\", r2, sizeof(r2) - 48);\n"
+        "   if (n2 == 0 || n2 >= sizeof(r2) - 48) strcpy(r2, \"C:\\\\ProgramData\");\n"
+        "   roots[0] = (n0 > 0 && n0 < sizeof(r0) - 48) ? r0 : NULL;\n"
+        "   roots[1] = (n1 > 0 && n1 < sizeof(r1) - 48) ? r1 : NULL;\n"
+        "   roots[2] = r2;\n"
+        "   for (int i = 0; i < 3; i++) {\n"
+        "      if (!roots[i] || !roots[i][0]) continue;\n"
+        "      size_t n = strlen(roots[i]);\n"
+        "      char tmp[MAX_PATH];\n"
+        "      if (n >= sizeof(tmp) - 48) continue;\n"
+        "      memcpy(tmp, roots[i], n + 1);\n"
+        "      while (n > 0 && (tmp[n - 1] == '\\\\' || tmp[n - 1] == '/')) tmp[--n] = '\\0';\n"
+        "      snprintf(base, sizeof(base), \"%s\\\\Adreno740\\\\shader_cache\\\\%s\", tmp, leaf);\n"
+        "      if (!mkdir || win_mkdir_parents(base))\n"
+        "         return ralloc_strdup(mem_ctx, base);\n"
+        "   }\n"
+        "   return NULL;\n"
+        "}\n\n"
+        "void\n"
+        "disk_cache_touch_cache_user_marker(char *path) { (void)path; }\n\n"
+        "void\n"
+        "disk_cache_delete_old_cache(void) {}\n\n"
+        "bool\n"
+        "disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)\n"
+        "{\n"
+        "   (void)mem_ctx;\n"
+        "   size_t size = sizeof(*cache->size) + CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE;\n"
+        "   char idx_path[MAX_PATH];\n"
+        "   snprintf(idx_path, sizeof(idx_path), \"%s\\\\index\", cache->path);\n"
+        "   HANDLE hf = CreateFileA(idx_path, GENERIC_READ | GENERIC_WRITE,\n"
+        "                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,\n"
+        "                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);\n"
+        "   if (hf != INVALID_HANDLE_VALUE) {\n"
+        "      LARGE_INTEGER cur_sz = {0};\n"
+        "      BOOL sized_ok = GetFileSizeEx(hf, &cur_sz) && (cur_sz.QuadPart >= (LONGLONG)size);\n"
+        "      if (!sized_ok) {\n"
+        "         LARGE_INTEGER li;\n"
+        "         li.QuadPart = (LONGLONG)size;\n"
+        "         sized_ok = SetFilePointerEx(hf, li, NULL, FILE_BEGIN) && SetEndOfFile(hf);\n"
+        "      }\n"
+        "      if (sized_ok) {\n"
+        "         HANDLE hm = CreateFileMappingA(hf, NULL, PAGE_READWRITE, 0, (DWORD)size, NULL);\n"
+        "         if (hm) {\n"
+        "            void *view = MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, size);\n"
+        "            if (view) {\n"
+        "               cache->index_file_handle = hf;\n"
+        "               cache->index_map_handle = hm;\n"
+        "               cache->index_mmap = (uint8_t *)view;\n"
+        "               cache->index_reserve_size = size;\n"
+        "               cache->size = (p_atomic_uint64_t *)cache->index_mmap;\n"
+        "               cache->stored_keys = cache->index_mmap + sizeof(*cache->size);\n"
+        "               return true;\n"
+        "            }\n"
+        "            CloseHandle(hm);\n"
+        "         }\n"
+        "      }\n"
+        "      CloseHandle(hf);\n"
+        "   }\n"
+        "   cache->index_mmap = (uint8_t *)calloc(1, size);\n"
+        "   if (!cache->index_mmap) return false;\n"
+        "   cache->index_reserve_size = size;\n"
+        "   cache->size = (p_atomic_uint64_t *)cache->index_mmap;\n"
+        "   cache->stored_keys = cache->index_mmap + sizeof(*cache->size);\n"
+        "   return true;\n"
+        "}\n\n"
+        "void\n"
+        "disk_cache_destroy_mmap(struct disk_cache *cache)\n"
+        "{\n"
+        "   if (cache->index_map_handle) {\n"
+        "      if (cache->index_mmap) UnmapViewOfFile(cache->index_mmap);\n"
+        "      CloseHandle((HANDLE)cache->index_map_handle);\n"
+        "      if (cache->index_file_handle) CloseHandle((HANDLE)cache->index_file_handle);\n"
+        "      cache->index_map_handle = NULL;\n"
+        "      cache->index_file_handle = NULL;\n"
+        "      cache->index_mmap = NULL;\n"
+        "   } else if (cache->index_mmap) {\n"
+        "      free(cache->index_mmap);\n"
+        "      cache->index_mmap = NULL;\n"
+        "   }\n"
+        "}\n\n"
+        "char *\n"
+        "disk_cache_get_cache_filename(struct disk_cache *cache, const cache_key key)\n"
+        "{\n"
+        "   char buf[CACHE_KEY_SIZE * 2 + 1];\n"
+        "   mesa_bytes_to_hex(buf, key, CACHE_KEY_SIZE);\n"
+        "   char dir[MAX_PATH];\n"
+        "   snprintf(dir, sizeof(dir), \"%s\\\\%c%c\", cache->path, buf[0], buf[1]);\n"
+        "   CreateDirectoryA(dir, NULL);\n"
+        "   size_t len = strlen(dir) + 1 + strlen(buf + 2) + 1;\n"
+        "   char *filename = (char *)malloc(len);\n"
+        "   if (!filename)\n"
+        "      return NULL;\n"
+        "   snprintf(filename, len, \"%s\\\\%s\", dir, buf + 2);\n"
+        "   return filename;\n"
+        "}\n\n"
+        "void\n"
+        "disk_cache_evict_item(struct disk_cache *cache, char *filename)\n"
+        "{\n"
+        "   if (!filename) return;\n"
+        "   WIN32_FILE_ATTRIBUTE_DATA fad;\n"
+        "   uint64_t sz = 0;\n"
+        "   if (GetFileAttributesExA(filename, GetFileExInfoStandard, &fad))\n"
+        "      sz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;\n"
+        "   if (DeleteFileA(filename) && cache && cache->size && sz > 0) {\n"
+        "      uint64_t cur = p_atomic_read_relaxed(&cache->size->value);\n"
+        "      p_atomic_add(&cache->size->value, cur >= sz ? -(int64_t)sz : -(int64_t)cur);\n"
+        "   }\n"
+        "   free(filename);\n"
+        "}\n\n"
+        "bool\n"
+        "disk_cache_evict_lru_item(struct disk_cache *cache)\n"
+        "{\n"
+        "   if (!cache || !cache->path) return false;\n"
+        "   static const char hex[] = \"0123456789abcdef\";\n"
+        "   unsigned b = (unsigned)(rand_xorshift128plus(cache->seed_xorshift128plus) & 0xffu);\n"
+        "   char pat[MAX_PATH];\n"
+        "   snprintf(pat, sizeof(pat), \"%s\\\\%c%c\\\\*\", cache->path, hex[b >> 4], hex[b & 0xf]);\n"
+        "   WIN32_FIND_DATAA fd;\n"
+        "   HANDLE h = FindFirstFileA(pat, &fd);\n"
+        "   if (h == INVALID_HANDLE_VALUE) return false;\n"
+        "   char oldest[MAX_PATH] = {0};\n"
+        "   uint64_t oldest_time = ~0ULL;\n"
+        "   do {\n"
+        "      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;\n"
+        "      uint64_t t = ((uint64_t)fd.ftLastAccessTime.dwHighDateTime << 32) | fd.ftLastAccessTime.dwLowDateTime;\n"
+        "      if (t < oldest_time) {\n"
+        "         oldest_time = t;\n"
+        "         snprintf(oldest, sizeof(oldest), \"%s\\\\%c%c\\\\%s\", cache->path, hex[b >> 4], hex[b & 0xf], fd.cFileName);\n"
+        "      }\n"
+        "   } while (FindNextFileA(h, &fd));\n"
+        "   FindClose(h);\n"
+        "   if (oldest[0]) {\n"
+        "      char *dup = strdup(oldest);\n"
+        "      if (dup) {\n"
+        "         disk_cache_evict_item(cache, dup);\n"
+        "         return true;\n"
+        "      }\n"
+        "   }\n"
+        "   return false;\n"
+        "}\n\n"
+        "bool\n"
+        "disk_cache_size_is_valid(struct disk_cache *cache)\n"
+        "{\n"
+        "   if (!cache || !cache->size)\n"
+        "      return true;\n"
+        "   uint64_t size = p_atomic_read_relaxed(&cache->size->value);\n"
+        "   return size <= cache->max_size * 4ULL;\n"
+        "}\n\n"
+        "void\n"
+        "disk_cache_recompute_size(struct disk_cache *cache)\n"
+        "{\n"
+        "   if (!cache || !cache->path || !cache->size)\n"
+        "      return;\n"
+        "   static const char hex[] = \"0123456789abcdef\";\n"
+        "   uint64_t total = 0;\n"
+        "   for (unsigned b = 0; b < 256; b++) {\n"
+        "      char pat[MAX_PATH];\n"
+        "      snprintf(pat, sizeof(pat), \"%s\\\\%c%c\\\\*\", cache->path, hex[b >> 4], hex[b & 0xf]);\n"
+        "      WIN32_FIND_DATAA fd;\n"
+        "      HANDLE h = FindFirstFileA(pat, &fd);\n"
+        "      if (h == INVALID_HANDLE_VALUE)\n"
+        "         continue;\n"
+        "      do {\n"
+        "         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)\n"
+        "            continue;\n"
+        "         total += ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;\n"
+        "      } while (FindNextFileA(h, &fd));\n"
+        "      FindClose(h);\n"
+        "   }\n"
+        "   p_atomic_set(&cache->size->value, total);\n"
+        "}\n\n"
+        "void\n"
+        "disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job, char *filename)\n"
+        "{\n"
+        "   struct disk_cache *cache = dc_job->cache;\n"
+        "   if (!cache || !filename || !dc_job->data || dc_job->size == 0) return;\n"
+        "   char tmp[MAX_PATH];\n"
+        "   snprintf(tmp, sizeof(tmp), \"%s.%lu.%lu.tmp\", filename,\n"
+        "            (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());\n"
+        "   HANDLE hf = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);\n"
+        "   if (hf == INVALID_HANDLE_VALUE) return;\n"
+        "   struct win_dc_hdr hdr;\n"
+        "   hdr.magic = A740_DC_MAGIC;\n"
+        "   hdr.data_size = (uint32_t)dc_job->size;\n"
+        "   hdr.driver_blob_size = (uint32_t)cache->driver_keys_blob_size;\n"
+        "   uint32_t crc = util_hash_crc32(cache->driver_keys_blob, cache->driver_keys_blob_size);\n"
+        "   crc ^= util_hash_crc32(dc_job->data, dc_job->size);\n"
+        "   hdr.crc32 = crc;\n"
+        "   DWORD wr = 0;\n"
+        "   bool ok = WriteFile(hf, &hdr, sizeof(hdr), &wr, NULL) && wr == sizeof(hdr);\n"
+        "   if (ok && cache->driver_keys_blob_size > 0)\n"
+        "      ok = WriteFile(hf, cache->driver_keys_blob, (DWORD)cache->driver_keys_blob_size, &wr, NULL) &&\n"
+        "           wr == (DWORD)cache->driver_keys_blob_size;\n"
+        "   if (ok)\n"
+        "      ok = WriteFile(hf, dc_job->data, (DWORD)dc_job->size, &wr, NULL) && wr == (DWORD)dc_job->size;\n"
+        "   CloseHandle(hf);\n"
+        "   if (ok && MoveFileExA(tmp, filename, MOVEFILE_REPLACE_EXISTING)) {\n"
+        "      if (cache->size)\n"
+        "         p_atomic_add(&cache->size->value, (int64_t)(sizeof(hdr) + cache->driver_keys_blob_size + dc_job->size));\n"
+        "   } else {\n"
+        "      DeleteFileA(tmp);\n"
+        "   }\n"
+        "}\n\n"
+        "void *\n"
+        "disk_cache_load_item(struct disk_cache *cache, char *filename, size_t *size)\n"
+        "{\n"
+        "   if (!cache || !filename) { free(filename); return NULL; }\n"
+        "   HANDLE hf = CreateFileA(filename, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,\n"
+        "                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);\n"
+        "   free(filename);\n"
+        "   if (hf == INVALID_HANDLE_VALUE) return NULL;\n"
+        "   struct win_dc_hdr hdr;\n"
+        "   DWORD rd = 0;\n"
+        "   if (!ReadFile(hf, &hdr, sizeof(hdr), &rd, NULL) || rd != sizeof(hdr) ||\n"
+        "       hdr.magic != A740_DC_MAGIC || hdr.driver_blob_size != cache->driver_keys_blob_size ||\n"
+        "       hdr.data_size == 0 || hdr.data_size > (64u * 1024u * 1024u)) {\n"
+        "      CloseHandle(hf);\n"
+        "      return NULL;\n"
+        "   }\n"
+        "   if (hdr.driver_blob_size > 0) {\n"
+        "      uint8_t *drv = (uint8_t *)malloc(hdr.driver_blob_size);\n"
+        "      if (!drv || !ReadFile(hf, drv, hdr.driver_blob_size, &rd, NULL) ||\n"
+        "          rd != hdr.driver_blob_size || memcmp(drv, cache->driver_keys_blob, hdr.driver_blob_size) != 0) {\n"
+        "         free(drv);\n"
+        "         CloseHandle(hf);\n"
+        "         return NULL;\n"
+        "      }\n"
+        "      free(drv);\n"
+        "   }\n"
+        "   uint8_t *data = (uint8_t *)malloc(hdr.data_size);\n"
+        "   if (!data || !ReadFile(hf, data, hdr.data_size, &rd, NULL) || rd != hdr.data_size) {\n"
+        "      free(data);\n"
+        "      CloseHandle(hf);\n"
+        "      return NULL;\n"
+        "   }\n"
+        "   CloseHandle(hf);\n"
+        "   uint32_t crc = util_hash_crc32(cache->driver_keys_blob, cache->driver_keys_blob_size);\n"
+        "   crc ^= util_hash_crc32(data, hdr.data_size);\n"
+        "   if (crc != hdr.crc32) {\n"
+        "      free(data);\n"
+        "      return NULL;\n"
+        "   }\n"
+        "   if (size) *size = hdr.data_size;\n"
+        "   return data;\n"
+        "}\n\n"
+        "bool disk_cache_load_cache_index_foz(void *m, struct disk_cache *c) { (void)m; (void)c; return false; }\n"
+        "bool disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *j) { (void)j; return false; }\n"
+        "void *disk_cache_load_item_foz(struct disk_cache *c, const cache_key k, size_t *s) { (void)c; (void)k; (void)s; return NULL; }\n"
+        "bool disk_cache_db_load_cache_index(void *m, struct disk_cache *c) { (void)m; (void)c; return false; }\n"
+        "bool disk_cache_db_write_item_to_disk(struct disk_cache_put_job *j) { (void)j; return false; }\n"
+        "void *disk_cache_db_load_item(struct disk_cache *c, const cache_key k, size_t *s) { (void)c; (void)k; (void)s; return NULL; }\n",
+        "src/util/disk_cache_os.c: implement atomic CRC32-verified Windows Disk Shader Cache (Mesa 27.0 BLAKE3 keys)",
+    )
+
+    # =========================================================================
+    # 6. Freedreno Common / IR3 / NIR / SPIR-V / Vulkan Runtime fixes
+    # =========================================================================
+
+    # 6a. src/freedreno/common/freedreno_common.h: LLVM 23 libc++ fix
+    replace_once(
+        root / "src/freedreno/common/freedreno_common.h",
+        "   using underlying = typename std::underlying_type_t<E>;\n",
+        "   using underlying = typename std::underlying_type<E>::type;\n",
+        "src/freedreno/common/freedreno_common.h: fix typename std::underlying_type_t for LLVM 23 libc++",
+    )
+
+    # 6b. src/freedreno/common/freedreno_rd_output.{h,c}: build cleanly without zlib
+    rd_out_h = root / "src/freedreno/common/freedreno_rd_output.h"
+    replace_once(
+        rd_out_h,
+        "#include <zlib.h>\n",
+        "#include <limits.h>\n"
+        "#ifdef HAVE_ZLIB\n"
+        "#include <zlib.h>\n"
+        "#endif\n",
+        "src/freedreno/common/freedreno_rd_output.h: guard <zlib.h> with HAVE_ZLIB",
+    )
+    replace_once(
+        rd_out_h,
+        "   gzFile file;\n",
+        "#ifdef HAVE_ZLIB\n"
+        "   gzFile file;\n"
+        "#else\n"
+        "   void *file;\n"
+        "#endif\n",
+        "src/freedreno/common/freedreno_rd_output.h: replace gzFile with void * when !HAVE_ZLIB",
+    )
+    rd_out_c = root / "src/freedreno/common/freedreno_rd_output.c"
+    rd_out_txt = rd_out_c.read_text(encoding="utf-8")
+    if "#ifndef HAVE_ZLIB" not in rd_out_txt:
+        rd_out_c.write_text(
+            "#ifndef HAVE_ZLIB\n"
+            "#include \"freedreno_rd_output.h\"\n"
+            "#include <string.h>\n"
+            "struct fd_rd_dump_env fd_rd_dump_env;\n"
+            "void fd_rd_dump_env_init(void) { memset(&fd_rd_dump_env, 0, sizeof(fd_rd_dump_env)); }\n"
+            "void fd_rd_output_init(struct fd_rd_output *o, const char *n) { (void)n; memset(o, 0, sizeof(*o)); o->trigger_fd = -1; }\n"
+            "void fd_rd_output_fini(struct fd_rd_output *o) { (void)o; }\n"
+            "bool fd_rd_output_begin(struct fd_rd_output *o, uint32_t f, uint32_t s) { (void)o; (void)f; (void)s; return false; }\n"
+            "void fd_rd_output_write_section(struct fd_rd_output *o, enum rd_sect_type t, const void *b, int s) { (void)o; (void)t; (void)b; (void)s; }\n"
+            "void fd_rd_output_end(struct fd_rd_output *o) { (void)o; }\n"
+            "#else\n"
+            + rd_out_txt
+            + "\n#endif\n",
+            encoding="utf-8",
+        )
+        print("[OK] src/freedreno/common/freedreno_rd_output.c: stub RD dump when !HAVE_ZLIB")
+    else:
+        print("[already] src/freedreno/common/freedreno_rd_output.c: stub RD dump when !HAVE_ZLIB")
+
+    # 6c. src/freedreno/ir3/instr-a3xx.h: avoid COFF weak symbol issue under FD_WDDM
+    replace_once(
+        root / "src/freedreno/ir3/instr-a3xx.h",
+        "                        const char *func) __attribute__((weak)) __attribute__((__noreturn__));\n",
+        "#ifdef FD_WDDM\n"
+        "                        const char *func) __attribute__((__noreturn__));\n"
+        "#else\n"
+        "                        const char *func) __attribute__((weak)) __attribute__((__noreturn__));\n"
+        "#endif\n",
+        "src/freedreno/ir3/instr-a3xx.h: drop weak attribute on ir3_assert_handler under FD_WDDM",
+    )
+
+    # 6d. src/vulkan/runtime/vk_image.h: expose drm_format_mod under FD_WDDM
+    replace_once(
+        root / "src/vulkan/runtime/vk_image.h",
+        "#if DETECT_OS_LINUX || DETECT_OS_BSD\n"
+        "   /* VK_EXT_drm_format_modifier",
+        "#if DETECT_OS_LINUX || DETECT_OS_BSD || defined(FD_WDDM)\n"
+        "   /* VK_EXT_drm_format_modifier",
+        "src/vulkan/runtime/vk_image.h: enable vk_image.drm_format_mod under FD_WDDM",
+    )
+
+    # 6e. src/compiler/nir/nir_opt_varyings.c: keep ARM64X stack frames under 16 KiB Windows limit
+    nov_c = root / "src/compiler/nir/nir_opt_varyings.c"
+    nov_txt = nov_c.read_text(encoding="utf-8")
+    nov_changed = False
+    for fn in (
+        "static bool\ntry_move_postdominator(",
+        "static bool\nbackward_inter_shader_code_motion(",
+        "static void\ncompact_varyings(",
+        "static void\ndeduplicate_outputs(",
+        "static void\npropagate_uniform_expressions(",
+    ):
+        if fn in nov_txt and ("__attribute__((noinline)) " + fn) not in nov_txt:
+            nov_txt = nov_txt.replace(fn, "__attribute__((noinline)) " + fn, 1)
+            nov_changed = True
+    if nov_changed:
+        nov_c.write_text(nov_txt, encoding="utf-8")
+        print("[OK] src/compiler/nir/nir_opt_varyings.c: mark 5 large pass helpers noinline")
+    else:
+        print("[already] src/compiler/nir/nir_opt_varyings.c: mark 5 large pass helpers noinline")
+
+    replace_once(
+        nov_c,
+        "   /* Gather the input loads used by the post-dominator using DFS. */\n"
+        "   nir_intrinsic_instr *loads[NUM_SCALAR_SLOTS * 8];\n",
+        "   /* Gather the input loads used by the post-dominator using DFS. */\n"
+        "   nir_intrinsic_instr **loads = malloc(sizeof(*loads) * NUM_SCALAR_SLOTS * 8);\n"
+        "   if (!loads)\n"
+        "      return false;\n",
+        "src/compiler/nir/nir_opt_varyings.c: heap-allocate loads[] in try_move_postdominator",
+    )
+    replace_once(
+        nov_c,
+        "      if (block != store->instr.block)\n"
+        "         return false;\n",
+        "      if (block != store->instr.block) {\n"
+        "         free(loads);\n"
+        "         return false;\n"
+        "      }\n",
+        "src/compiler/nir/nir_opt_varyings.c: free loads on block mismatch in try_move_postdominator",
+    )
+    replace_once(
+        nov_c,
+        "        !(nir_op_infos[nir_instr_as_alu(postdom)->op].output_type & nir_type_float)))\n"
+        "      return false;\n",
+        "        !(nir_op_infos[nir_instr_as_alu(postdom)->op].output_type & nir_type_float))) {\n"
+        "      free(loads);\n"
+        "      return false;\n"
+        "   }\n",
+        "src/compiler/nir/nir_opt_varyings.c: free loads on non-float convergent exit in try_move_postdominator",
+    )
+    replace_once(
+        nov_c,
+        "   *progress |= nir_progress_producer | nir_progress_consumer;\n"
+        "   return true;\n"
+        "}\n",
+        "   *progress |= nir_progress_producer | nir_progress_consumer;\n"
+        "   free(loads);\n"
+        "   return true;\n"
+        "}\n",
+        "src/compiler/nir/nir_opt_varyings.c: free loads on success return in try_move_postdominator",
+    )
+    replace_once(
+        nov_c,
+        "   struct {\n"
+        "      nir_def *def;\n"
+        "      nir_intrinsic_instr *first_load;\n"
+        "   } movable_loads[NUM_SCALAR_SLOTS];\n",
+        "   struct {\n"
+        "      nir_def *def;\n"
+        "      nir_intrinsic_instr *first_load;\n"
+        "   } *movable_loads = calloc(NUM_SCALAR_SLOTS, sizeof(*movable_loads));\n"
+        "   if (!movable_loads)\n"
+        "      return false;\n",
+        "src/compiler/nir/nir_opt_varyings.c: heap-allocate movable_loads[] in backward_inter_shader_code_motion",
+    )
+    replace_once(
+        nov_c,
+        "      assert(num_movable_loads < ARRAY_SIZE(movable_loads));\n",
+        "      assert(num_movable_loads < NUM_SCALAR_SLOTS);\n",
+        "src/compiler/nir/nir_opt_varyings.c: update ARRAY_SIZE(movable_loads) after heap alloc",
+    )
+    replace_once(
+        nov_c,
+        "   if (!num_movable_loads)\n"
+        "      return false;\n",
+        "   if (!num_movable_loads) {\n"
+        "      free(movable_loads);\n"
+        "      return false;\n"
+        "   }\n",
+        "src/compiler/nir/nir_opt_varyings.c: free movable_loads on empty return",
+    )
+    replace_once(
+        nov_c,
+        "            ralloc_free(postdom_state);\n"
+        "            return true;\n"
+        "         }\n\n"
+        "         movable_postdom->pass_flags |= FLAG_POST_DOMINATOR_PROCESSED;\n"
+        "      }\n"
+        "   }\n\n"
+        "   ralloc_free(postdom_state);\n"
+        "   return false;\n",
+        "            ralloc_free(postdom_state);\n"
+        "            free(movable_loads);\n"
+        "            return true;\n"
+        "         }\n\n"
+        "         movable_postdom->pass_flags |= FLAG_POST_DOMINATOR_PROCESSED;\n"
+        "      }\n"
+        "   }\n\n"
+        "   ralloc_free(postdom_state);\n"
+        "   free(movable_loads);\n"
+        "   return false;\n",
+        "src/compiler/nir/nir_opt_varyings.c: free movable_loads on all exits",
+    )
+
+    # 6f. src/compiler/spirv/vtn_cfg.c: NULL SSA call param guard
+    vtn_cfg_c = root / "src/compiler/spirv/vtn_cfg.c"
+    replace_once(
+        vtn_cfg_c,
+        "   } else if (glsl_type_is_vector_or_scalar(value->type)) {\n"
+        "      call->params[(*param_idx)++] = nir_src_for_ssa(value->def);\n"
+        "   } else {\n",
+        "   } else if (glsl_type_is_vector_or_scalar(value->type)) {\n"
+        "      nir_def *def = value->def;\n"
+        "      if (!def) {\n"
+        "         def = nir_imm_zero(&b->nb, glsl_get_vector_elements(value->type),\n"
+        "                            glsl_get_bit_size(value->type));\n"
+        "      }\n"
+        "      call->params[(*param_idx)++] = nir_src_for_ssa(def);\n"
+        "   } else {\n",
+        "src/compiler/spirv/vtn_cfg.c: guard NULL value->def in vtn_ssa_value_add_to_call_params",
+    )
+    replace_once(
+        vtn_cfg_c,
+        "   for (unsigned i = 0; i < vtn_callee->type->length; i++) {\n"
+        "      vtn_ssa_value_add_to_call_params(b, vtn_ssa_value(b, w[4 + i]),\n"
+        "                                       call, &param_idx);\n"
+        "   }\n"
+        "   assert(param_idx == call->num_params);\n",
+        "   for (unsigned i = 0; i < vtn_callee->type->length; i++) {\n"
+        "      vtn_ssa_value_add_to_call_params(b, vtn_ssa_value(b, w[4 + i]),\n"
+        "                                       call, &param_idx);\n"
+        "   }\n"
+        "   for (unsigned i = 0; i < call->num_params; i++) {\n"
+        "      const struct glsl_type *type = call->callee->params[i].type;\n"
+        "      if (!call->params[i].ssa && glsl_type_is_vector_or_scalar(type)) {\n"
+        "         call->params[i] = nir_src_for_ssa(nir_imm_zero(\n"
+        "            &b->nb, glsl_get_vector_elements(type), glsl_get_bit_size(type)));\n"
+        "      }\n"
+        "   }\n"
+        "   assert(param_idx == call->num_params);\n",
+        "src/compiler/spirv/vtn_cfg.c: fill missing vector/scalar SSA call params with zero",
+    )
+
+    # =========================================================================
+    # 7. Windows WSI: Turnip tu_wsi.{h,cc} + wsi_common_win32.cpp
+    #    (Zero-copy D3D11 DXGI Flip-Model swapchain + clean GDI DIB fallback)
+    # =========================================================================
+    replace_once(
+        root / "src/freedreno/vulkan/tu_wsi.h",
+        "#if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \\\n"
+        "    defined(VK_USE_PLATFORM_XCB_KHR) || \\\n"
+        "    defined(VK_USE_PLATFORM_XLIB_KHR) || \\\n"
+        "    defined(VK_USE_PLATFORM_DISPLAY_KHR)\n",
+        "#if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \\\n"
+        "    defined(VK_USE_PLATFORM_XCB_KHR) || \\\n"
+        "    defined(VK_USE_PLATFORM_XLIB_KHR) || \\\n"
+        "    defined(VK_USE_PLATFORM_DISPLAY_KHR) || \\\n"
+        "    defined(VK_USE_PLATFORM_WIN32_KHR)\n",
+        "src/freedreno/vulkan/tu_wsi.h: include VK_USE_PLATFORM_WIN32_KHR in TU_USE_WSI_PLATFORM",
+    )
+
+    tu_wsi_cc = root / "src/freedreno/vulkan/tu_wsi.cc"
+    replace_once(
+        tu_wsi_cc,
+        "#include \"wsi_common_drm.h\"\n",
+        "#ifndef _WIN32\n"
+        "#include \"wsi_common_drm.h\"\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_wsi.cc: guard wsi_common_drm.h on _WIN32",
+    )
+    replace_once(
+        tu_wsi_cc,
+        "#ifdef HAVE_LIBDRM\n"
+        "   VK_FROM_HANDLE(tu_physical_device, pdevice, physicalDevice);\n"
+        "   return wsi_common_drm_devices_equal(fd, pdevice->local_fd);\n",
+        "#if defined(HAVE_LIBDRM) && !defined(_WIN32)\n"
+        "   VK_FROM_HANDLE(tu_physical_device, pdevice, physicalDevice);\n"
+        "   return wsi_common_drm_devices_equal(fd, pdevice->local_fd);\n",
+        "src/freedreno/vulkan/tu_wsi.cc: return true in tu_wsi_can_present_on_device on _WIN32",
+    )
+    replace_once(
+        tu_wsi_cc,
+        "   physical_device->wsi_device.supports_modifiers = true;\n",
+        "#ifdef _WIN32\n"
+        "   physical_device->wsi_device.supports_modifiers = false;\n"
+        "#else\n"
+        "   physical_device->wsi_device.supports_modifiers = true;\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_wsi.cc: disable DRM modifiers in Win32 WSI",
+    )
+
+    wsi_win32 = root / "src/vulkan/wsi/wsi_common_win32.cpp"
+    replace_once(
+        wsi_win32,
+        "#include <dxgi1_4.h>\n"
+        "#include <directx/d3d12.h>\n",
+        "#include <dxgi1_4.h>\n"
+        "#include <d3d11.h>\n"
+        "#include <directx/d3d12.h>\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: include <d3d11.h> for DXGI flip-model zero-copy WSI",
+    )
+    replace_once(
+        wsi_win32,
+        "   struct {\n"
+        "      ID3D12Resource *swapchain_res;\n"
+        "   } dxgi;\n",
+        "   struct {\n"
+        "      ID3D12Resource *swapchain_res;\n"
+        "   } dxgi;\n"
+        "#ifdef FD_WDDM\n"
+        "   struct {\n"
+        "      ID3D11Texture2D *shared_tex;\n"
+        "      uint32_t gem_name;\n"
+        "   } d3d11;\n"
+        "#endif\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: add D3D11 shared texture state to wsi_win32_image",
+    )
+    replace_once(
+        wsi_win32,
+        "   HWND wnd;\n"
+        "   HDC chain_dc;\n",
+        "   HWND wnd;\n"
+        "   HDC chain_dc;\n"
+        "#ifdef FD_WDDM\n"
+        "   struct {\n"
+        "      HMODULE d3d11_mod;\n"
+        "      ID3D11Device *dev;\n"
+        "      ID3D11DeviceContext *ctx;\n"
+        "      IDXGISwapChain *sc;\n"
+        "      UINT sc_flags;\n"
+        "      D3D11_TEXTURE2D_DESC tex_desc;\n"
+        "      uint32_t shared_pitch;\n"
+        "      uint32_t shared_size;\n"
+        "      bool active;\n"
+        "   } d3d11;\n"
+        "#endif\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: add D3D11 DXGI flip-model swapchain state",
+    )
+    replace_once(
+        wsi_win32,
+        "   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {\n"
+        "      array = present_modes_gdi;\n"
+        "      array_size = ARRAY_SIZE(present_modes_gdi);\n"
+        "   } else {\n"
+        "      array = present_modes_dxgi;\n"
+        "      array_size = ARRAY_SIZE(present_modes_dxgi);\n"
+        "   }\n",
+        "#ifdef FD_WDDM\n"
+        "   if (!wsi_device->sw) {\n"
+        "      array = present_modes_dxgi;\n"
+        "      array_size = ARRAY_SIZE(present_modes_dxgi);\n"
+        "   } else\n"
+        "#endif\n"
+        "   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {\n"
+        "      array = present_modes_gdi;\n"
+        "      array_size = ARRAY_SIZE(present_modes_gdi);\n"
+        "   } else {\n"
+        "      array = present_modes_dxgi;\n"
+        "      array_size = ARRAY_SIZE(present_modes_dxgi);\n"
+        "   }\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: expose IMMEDIATE/MAILBOX/FIFO present modes on FD_WDDM",
+    )
+    replace_once(
+        wsi_win32,
+        "static VkResult\n"
+        "wsi_win32_image_init(VkDevice device_h,\n",
+        "#ifdef FD_WDDM\n"
+        "static const GUID WSI_IID_ID3D11Texture2D = {\n"
+        "   0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}\n"
+        "};\n"
+        "static const GUID WSI_IID_IDXGIResource = {\n"
+        "   0x035f3ab4, 0x482e, 0x4e50, {0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b}\n"
+        "};\n\n"
+        "static bool\n"
+        "wsi_win32_init_d3d11_dxgi(struct wsi_win32_swapchain *chain, HWND hwnd,\n"
+        "                          VkExtent2D extent, uint32_t num_images)\n"
+        "{\n"
+        "   if (!hwnd || extent.width == 0 || extent.height == 0)\n"
+        "      return false;\n"
+        "   HMODULE mod = LoadLibraryExA(\"d3d11.dll\", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);\n"
+        "   if (!mod)\n"
+        "      mod = LoadLibraryA(\"d3d11.dll\");\n"
+        "   if (!mod)\n"
+        "      return false;\n"
+        "   PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN pfnCreate =\n"
+        "      (PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN)GetProcAddress(mod, \"D3D11CreateDeviceAndSwapChain\");\n"
+        "   if (!pfnCreate) {\n"
+        "      FreeLibrary(mod);\n"
+        "      return false;\n"
+        "   }\n"
+        "   DXGI_SWAP_CHAIN_DESC desc;\n"
+        "   memset(&desc, 0, sizeof(desc));\n"
+        "   desc.BufferCount = num_images < 2 ? 2 : num_images;\n"
+        "   desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;\n"
+        "   desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;\n"
+        "   desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;\n"
+        "   desc.BufferDesc.Width = extent.width;\n"
+        "   desc.BufferDesc.Height = extent.height;\n"
+        "   desc.SampleDesc.Count = 1;\n"
+        "   desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;\n"
+        "   desc.Windowed = TRUE;\n"
+        "   desc.OutputWindow = hwnd;\n"
+        "   static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };\n"
+        "   HRESULT hr = pfnCreate(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,\n"
+        "                          levels, 2, D3D11_SDK_VERSION, &desc,\n"
+        "                          &chain->d3d11.sc, &chain->d3d11.dev, NULL, &chain->d3d11.ctx);\n"
+        "   if (FAILED(hr)) {\n"
+        "      desc.Flags = 0;\n"
+        "      hr = pfnCreate(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,\n"
+        "                     levels, 2, D3D11_SDK_VERSION, &desc,\n"
+        "                     &chain->d3d11.sc, &chain->d3d11.dev, NULL, &chain->d3d11.ctx);\n"
+        "   }\n"
+        "   if (FAILED(hr) || !chain->d3d11.sc || !chain->d3d11.dev || !chain->d3d11.ctx) {\n"
+        "      if (chain->d3d11.ctx) chain->d3d11.ctx->Release();\n"
+        "      if (chain->d3d11.sc) chain->d3d11.sc->Release();\n"
+        "      if (chain->d3d11.dev) chain->d3d11.dev->Release();\n"
+        "      memset(&chain->d3d11, 0, sizeof(chain->d3d11));\n"
+        "      FreeLibrary(mod);\n"
+        "      return false;\n"
+        "   }\n"
+        "   chain->d3d11.d3d11_mod = mod;\n"
+        "   chain->d3d11.sc_flags = desc.Flags;\n"
+        "   memset(&chain->d3d11.tex_desc, 0, sizeof(chain->d3d11.tex_desc));\n"
+        "   chain->d3d11.tex_desc.Width = extent.width;\n"
+        "   chain->d3d11.tex_desc.Height = extent.height;\n"
+        "   chain->d3d11.tex_desc.MipLevels = 1;\n"
+        "   chain->d3d11.tex_desc.ArraySize = 1;\n"
+        "   chain->d3d11.tex_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;\n"
+        "   chain->d3d11.tex_desc.SampleDesc.Count = 1;\n"
+        "   chain->d3d11.tex_desc.Usage = D3D11_USAGE_DEFAULT;\n"
+        "   chain->d3d11.tex_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;\n"
+        "   chain->d3d11.tex_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;\n\n"
+        "   /* Probe one shared texture to learn exact KMD linear stride & size before wsi_create_image */\n"
+        "   ID3D11Texture2D *probe = NULL;\n"
+        "   unsigned bo = 0, off = 0, pitch = 0, sz = 0;\n"
+        "   if (SUCCEEDED(chain->d3d11.dev->CreateTexture2D(&chain->d3d11.tex_desc, NULL, &probe)) && probe) {\n"
+        "      IDXGIResource *dxres = NULL;\n"
+        "      if (SUCCEEDED(probe->QueryInterface(WSI_IID_IDXGIResource, (void **)&dxres)) && dxres) {\n"
+        "         HANDLE hShare = NULL;\n"
+        "         if (SUCCEEDED(dxres->GetSharedHandle(&hShare)) && hShare)\n"
+        "            fd_wddm_open_shared_handle(-1, hShare, &bo, &off, &pitch, &sz);\n"
+        "         dxres->Release();\n"
+        "      }\n"
+        "      probe->Release();\n"
+        "   }\n"
+        "   if (bo == 0 || pitch < extent.width * 4u || sz < pitch * extent.height) {\n"
+        "      chain->d3d11.ctx->Release();\n"
+        "      chain->d3d11.sc->Release();\n"
+        "      chain->d3d11.dev->Release();\n"
+        "      FreeLibrary(mod);\n"
+        "      memset(&chain->d3d11, 0, sizeof(chain->d3d11));\n"
+        "      return false;\n"
+        "   }\n"
+        "   chain->d3d11.shared_pitch = pitch;\n"
+        "   chain->d3d11.shared_size = sz;\n"
+        "   chain->d3d11.active = true;\n"
+        "   return true;\n"
+        "}\n\n"
+        "static VkResult\n"
+        "wsi_create_wddm_buffer_image_mem(const struct wsi_swapchain *drv_chain,\n"
+        "                                 const struct wsi_image_info *info,\n"
+        "                                 struct wsi_image *image)\n"
+        "{\n"
+        "   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;\n"
+        "   struct wsi_win32_image *wimg = container_of(image, struct wsi_win32_image, base);\n"
+        "   const struct wsi_device *wsi = drv_chain->wsi;\n\n"
+        "   ID3D11Texture2D *stex = NULL;\n"
+        "   unsigned bo = 0, off = 0, pitch = 0, sz = 0;\n"
+        "   if (FAILED(chain->d3d11.dev->CreateTexture2D(&chain->d3d11.tex_desc, NULL, &stex)) || !stex)\n"
+        "      return VK_ERROR_OUT_OF_DEVICE_MEMORY;\n"
+        "   IDXGIResource *dxres = NULL;\n"
+        "   if (SUCCEEDED(stex->QueryInterface(WSI_IID_IDXGIResource, (void **)&dxres)) && dxres) {\n"
+        "      HANDLE hShare = NULL;\n"
+        "      if (SUCCEEDED(dxres->GetSharedHandle(&hShare)) && hShare)\n"
+        "         fd_wddm_open_shared_handle(-1, hShare, &bo, &off, &pitch, &sz);\n"
+        "      dxres->Release();\n"
+        "   }\n"
+        "   if (bo == 0 || pitch != info->linear_stride || sz < info->linear_size) {\n"
+        "      stex->Release();\n"
+        "      return VK_ERROR_OUT_OF_DEVICE_MEMORY;\n"
+        "   }\n"
+        "   wimg->d3d11.shared_tex = stex;\n"
+        "   wimg->d3d11.gem_name = bo;\n\n"
+        "   const VkBufferCreateInfo buffer_info = {\n"
+        "      VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0,\n"
+        "      info->linear_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,\n"
+        "      VK_SHARING_MODE_EXCLUSIVE, 0, NULL,\n"
+        "   };\n"
+        "   VkResult result = wsi->CreateBuffer(drv_chain->device, &buffer_info, &drv_chain->alloc, &image->blit.buffer);\n"
+        "   if (result != VK_SUCCESS)\n"
+        "      return result;\n\n"
+        "   VkMemoryRequirements reqs;\n"
+        "   wsi->GetBufferMemoryRequirements(drv_chain->device, image->blit.buffer, &reqs);\n"
+        "   VkImportMemoryFdInfoKHR import_info = {\n"
+        "      VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL,\n"
+        "      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,\n"
+        "      (int)(0x40000000u | bo),\n"
+        "   };\n"
+        "   VkMemoryAllocateInfo buf_mem_info = {\n"
+        "      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import_info,\n"
+        "      sz, info->select_blit_dst_memory_type(wsi, reqs.memoryTypeBits),\n"
+        "   };\n"
+        "   result = wsi->AllocateMemory(drv_chain->device, &buf_mem_info, &drv_chain->alloc, &image->blit.memory);\n"
+        "   if (result != VK_SUCCESS)\n"
+        "      return result;\n"
+        "   result = wsi->BindBufferMemory(drv_chain->device, image->blit.buffer, image->blit.memory, off);\n"
+        "   if (result != VK_SUCCESS)\n"
+        "      return result;\n\n"
+        "   wsi->GetImageMemoryRequirements(drv_chain->device, image->image, &reqs);\n"
+        "   const VkMemoryDedicatedAllocateInfo mem_ded = {\n"
+        "      VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, image->image, VK_NULL_HANDLE,\n"
+        "   };\n"
+        "   const VkMemoryAllocateInfo img_mem_info = {\n"
+        "      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &mem_ded,\n"
+        "      reqs.size, info->select_image_memory_type(wsi, reqs.memoryTypeBits),\n"
+        "   };\n"
+        "   result = wsi->AllocateMemory(drv_chain->device, &img_mem_info, &drv_chain->alloc, &image->memory);\n"
+        "   if (result != VK_SUCCESS)\n"
+        "      return result;\n"
+        "   image->num_planes = 1;\n"
+        "   image->sizes[0] = info->linear_size;\n"
+        "   image->row_pitches[0] = info->linear_stride;\n"
+        "   image->offsets[0] = 0;\n"
+        "   return VK_SUCCESS;\n"
+        "}\n"
+        "#endif\n\n"
+        "static VkResult\n"
+        "wsi_win32_image_init(VkDevice device_h,\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: add zero-copy D3D11 DXGI flip-model helpers",
+    )
+    replace_once(
+        wsi_win32,
+        "   if (chain->dxgi)\n"
+        "      return VK_SUCCESS;\n\n"
+        "   chain->chain_dc = GetDC(chain->wnd);\n",
+        "   if (chain->dxgi)\n"
+        "      return VK_SUCCESS;\n"
+        "#ifdef FD_WDDM\n"
+        "   if (chain->d3d11.active)\n"
+        "      return VK_SUCCESS;\n"
+        "#endif\n\n"
+        "   if (!chain->chain_dc)\n"
+        "      chain->chain_dc = GetDC(chain->wnd);\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: skip GDI DIB when D3D11 active and avoid GetDC leak",
+    )
+    replace_once(
+        wsi_win32,
+        "   if (image->dxgi.swapchain_res)\n"
+        "      image->dxgi.swapchain_res->Release();\n",
+        "   if (image->dxgi.swapchain_res)\n"
+        "      image->dxgi.swapchain_res->Release();\n"
+        "#ifdef FD_WDDM\n"
+        "   if (image->d3d11.shared_tex) {\n"
+        "      image->d3d11.shared_tex->Release();\n"
+        "      image->d3d11.shared_tex = NULL;\n"
+        "   }\n"
+        "#endif\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: release D3D11 shared texture on image destroy",
+    )
+    replace_once(
+        wsi_win32,
+        "   DeleteDC(chain->chain_dc);\n",
+        "   if (chain->chain_dc)\n"
+        "      ReleaseDC(chain->wnd, chain->chain_dc);\n"
+        "#ifdef FD_WDDM\n"
+        "   if (chain->d3d11.ctx) chain->d3d11.ctx->Release();\n"
+        "   if (chain->d3d11.sc) chain->d3d11.sc->Release();\n"
+        "   if (chain->d3d11.dev) chain->d3d11.dev->Release();\n"
+        "   if (chain->d3d11.d3d11_mod) FreeLibrary(chain->d3d11.d3d11_mod);\n"
+        "#endif\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: fix ReleaseDC leak and cleanup D3D11 DXGI swapchain",
+    )
+    replace_once(
+        wsi_win32,
+        "   if (chain->dxgi)\n"
+        "      return wsi_win32_queue_present_dxgi(chain, image, damage);\n\n"
+        "   char *ptr = (char *)image->base.cpu_map;\n",
+        "   if (chain->dxgi)\n"
+        "      return wsi_win32_queue_present_dxgi(chain, image, damage);\n\n"
+        "#ifdef FD_WDDM\n"
+        "   if (chain->d3d11.active && chain->d3d11.sc && image->d3d11.shared_tex) {\n"
+        "      ID3D11Texture2D *bb = NULL;\n"
+        "      if (SUCCEEDED(chain->d3d11.sc->GetBuffer(0, WSI_IID_ID3D11Texture2D, (void **)&bb)) && bb) {\n"
+        "         chain->d3d11.ctx->CopyResource(bb, image->d3d11.shared_tex);\n"
+        "         bb->Release();\n"
+        "      }\n"
+        "      UINT sync_int = (chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR) ? 1u : 0u;\n"
+        "      UINT pflags = (chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&\n"
+        "                     (chain->d3d11.sc_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))\n"
+        "         ? DXGI_PRESENT_ALLOW_TEARING : 0u;\n"
+        "      HRESULT hr = chain->d3d11.sc->Present(sync_int, pflags);\n"
+        "      if (FAILED(hr) && pflags)\n"
+        "         hr = chain->d3d11.sc->Present(sync_int, 0);\n"
+        "      wsi_win32_set_image_idle(chain, image);\n"
+        "      chain->status = SUCCEEDED(hr) ? VK_SUCCESS : VK_ERROR_OUT_OF_DATE_KHR;\n"
+        "      return chain->status;\n"
+        "   }\n"
+        "   if (chain->base.fences && chain->base.fences[image_index])\n"
+        "      chain->wsi->wsi->WaitForFences(chain->base.device, 1, &chain->base.fences[image_index], VK_TRUE, 2000000000ULL);\n"
+        "#endif\n\n"
+        "   char *ptr = (char *)image->base.cpu_map;\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: zero-copy DXGI Present (with acquire_cond wakeup) + synced GDI DIB fallback",
+    )
+    replace_once(
+        wsi_win32,
+        "   if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {\n"
+        "      result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);\n"
+        "      if (result != VK_SUCCESS)\n"
+        "         goto fail;\n"
+        "   }\n",
+        "   if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {\n"
+        "      result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);\n"
+        "      if (result != VK_SUCCESS)\n"
+        "         goto fail;\n"
+        "   }\n"
+        "#ifdef FD_WDDM\n"
+        "   else if (!wsi_device->sw && chain->base.blit.type == WSI_SWAPCHAIN_BUFFER_BLIT &&\n"
+        "            wsi_win32_init_d3d11_dxgi(chain, surface->base.hwnd, create_info->imageExtent, num_images)) {\n"
+        "      chain->base.image_info.linear_stride = chain->d3d11.shared_pitch;\n"
+        "      chain->base.image_info.linear_size = chain->d3d11.shared_size;\n"
+        "      chain->base.image_info.create_mem = wsi_create_wddm_buffer_image_mem;\n"
+        "   }\n"
+        "#endif\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: wire D3D11 DXGI flip-model zero-copy path into swapchain creation",
+    )
+    replace_once(
+        wsi_win32,
+        "   if (!wsi_device->sw) {\n"
+        "      wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);\n",
+        "   if (!wsi_device->sw && wsi_device->win32.get_d3d12_command_queue) {\n"
+        "      wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: do not require DComp/D3D12 queue in wsi_win32_init_wsi for Turnip",
+    )
+
+    # =========================================================================
+    # 8. Turnip WDDM/MSM KMD bridge, Hybrid Sparse Residency, External Memory Win32
+    # =========================================================================
+
+    # 8a. src/freedreno/vulkan/tu_cs_breadcrumbs.cc: _WIN32 no-op stubs
+    tu_bc = root / "src/freedreno/vulkan/tu_cs_breadcrumbs.cc"
+    tu_bc_txt = tu_bc.read_text(encoding="utf-8")
+    if "#ifdef _WIN32" not in tu_bc_txt:
+        tu_bc.write_text(
+            "/* Copyright © 2022 Igalia S.L. - SPDX-License-Identifier: MIT */\n"
+            "#ifdef _WIN32\n"
+            "#include \"tu_cs.h\"\n"
+            "#include \"tu_device.h\"\n"
+            "void tu_breadcrumbs_init(struct tu_device *device) { device->breadcrumbs_ctx = NULL; }\n"
+            "void tu_breadcrumbs_finish(struct tu_device *device) { (void)device; }\n"
+            "void tu_cs_emit_sync_breadcrumb(struct tu_cs *cs, uint8_t opcode, uint16_t cnt) { (void)cs; (void)opcode; (void)cnt; }\n"
+            "#else\n"
+            + tu_bc_txt
+            + "\n#endif\n",
+            encoding="utf-8",
+        )
+        print("[OK] src/freedreno/vulkan/tu_cs_breadcrumbs.cc: _WIN32 no-op stubs")
+    else:
+        print("[already] src/freedreno/vulkan/tu_cs_breadcrumbs.cc: _WIN32 no-op stubs")
+
+    # 8b. src/freedreno/vulkan/tu_knl.h: track WDDM sparse VMA reservation
+    replace_once(
+        root / "src/freedreno/vulkan/tu_knl.h",
+        "      struct {\n"
+        "         uint64_t iova;\n"
+        "         uint64_t size;\n"
+        "         bool backs_lazy_bo;\n"
+        "      } msm;\n",
+        "      struct {\n"
+        "         uint64_t iova;\n"
+        "         uint64_t size;\n"
+        "         bool backs_lazy_bo;\n"
+        "         bool wddm_reserved;\n"
+        "      } msm;\n",
+        "src/freedreno/vulkan/tu_knl.h: add wddm_reserved flag to tu_sparse_vma::msm",
+    )
+
+    # 8c. src/freedreno/vulkan/tu_knl.cc: unmap, sync_cache, enumerate, try_create
+    tu_knl_cc = root / "src/freedreno/vulkan/tu_knl.cc"
+    replace_once(
+        tu_knl_cc,
+        "   if (reserve) {\n"
+        "      void *map = mmap(bo->map, bo->size, PROT_NONE,\n"
+        "                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);\n"
+        "      if (map == MAP_FAILED)\n"
+        "         return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,\n"
+        "                          \"Failed to replace mapping with reserved memory\");\n"
+        "   } else {\n"
+        "      munmap(bo->map, bo->size);\n"
+        "   }\n",
+        "#ifdef FD_WDDM\n"
+        "   (void)reserve;\n"
+        "   munmap(bo->map, bo->size);\n"
+        "#else\n"
+        "   if (reserve) {\n"
+        "      void *map = mmap(bo->map, bo->size, PROT_NONE,\n"
+        "                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);\n"
+        "      if (map == MAP_FAILED)\n"
+        "         return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,\n"
+        "                          \"Failed to replace mapping with reserved memory\");\n"
+        "   } else {\n"
+        "      munmap(bo->map, bo->size);\n"
+        "   }\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl.cc: avoid MAP_FIXED in tu_bo_unmap on FD_WDDM",
+    )
+    replace_once(
+        tu_knl_cc,
+        "   char *start = static_cast<char *>(bo->map) + offset;\n\n"
+        "   size = size == VK_WHOLE_SIZE ? (bo->size - offset) : size;\n"
+        "   if (op == TU_MEM_SYNC_CACHE_TO_GPU) {\n"
+        "      util_flush_range(start, size);\n"
+        "   } else {\n"
+        "      util_flush_inval_range(start, size);\n"
+        "   }\n",
+        "#if DETECT_OS_WINDOWS\n"
+        "   (void)dev; (void)bo; (void)offset; (void)size; (void)op;\n"
+        "   __sync_synchronize();\n"
+        "#else\n"
+        "   char *start = static_cast<char *>(bo->map) + offset;\n\n"
+        "   size = size == VK_WHOLE_SIZE ? (bo->size - offset) : size;\n"
+        "   if (op == TU_MEM_SYNC_CACHE_TO_GPU) {\n"
+        "      util_flush_range(start, size);\n"
+        "   } else {\n"
+        "      util_flush_inval_range(start, size);\n"
+        "   }\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl.cc: avoid EL0 cache flush ops in tu_bo_sync_cache on Windows",
+    )
+    replace_once(
+        tu_knl_cc,
+        "VkResult\n"
+        "tu_enumerate_devices(struct vk_instance *vk_instance)\n"
+        "{\n"
+        "#ifdef TU_HAS_KGSL\n",
+        "VkResult\n"
+        "tu_enumerate_devices(struct vk_instance *vk_instance)\n"
+        "{\n"
+        "#if defined(FD_WDDM) && defined(TU_HAS_MSM)\n"
+        "   struct tu_instance *instance =\n"
+        "      container_of(vk_instance, struct tu_instance, vk);\n"
+        "   int fd = fd_wddm_open_kmt();\n"
+        "   if (fd < 0)\n"
+        "      return VK_ERROR_INCOMPATIBLE_DRIVER;\n"
+        "   drmVersionPtr version = drmGetVersion(fd);\n"
+        "   if (!version) {\n"
+        "      fd_wddm_close(fd);\n"
+        "      return VK_ERROR_INCOMPATIBLE_DRIVER;\n"
+        "   }\n"
+        "   struct tu_physical_device *device = NULL;\n"
+        "   VkResult result = VK_ERROR_INCOMPATIBLE_DRIVER;\n"
+        "   if (strcmp(version->name, \"msm\") == 0)\n"
+        "      result = tu_knl_drm_msm_load(instance, fd, version, &device);\n"
+        "   drmFreeVersion(version);\n"
+        "   if (result != VK_SUCCESS) {\n"
+        "      fd_wddm_close(fd);\n"
+        "      vk_free(&instance->vk.alloc, device);\n"
+        "      return result;\n"
+        "   }\n"
+        "   device->master_fd = -1;\n"
+        "   device->kgsl_dma_fd = -1;\n"
+        "   device->has_master = false;\n"
+        "   device->has_local = false;\n"
+        "   snprintf(device->fd_path, ARRAY_SIZE(device->fd_path), \"wddm://adreno740\");\n"
+        "   result = tu_physical_device_init(device, instance);\n"
+        "   if (result != VK_SUCCESS) {\n"
+        "      fd_wddm_close(fd);\n"
+        "      vk_free(&instance->vk.alloc, device);\n"
+        "      return result;\n"
+        "   }\n"
+        "   list_addtail(&device->vk.link, &instance->vk.physical_devices.list);\n"
+        "   return VK_SUCCESS;\n"
+        "#elif defined(TU_HAS_KGSL)\n",
+        "src/freedreno/vulkan/tu_knl.cc: enumerate Adreno 740 via fd_wddm_open_kmt() on Windows",
+    )
+    replace_once(
+        tu_knl_cc,
+        "   struct stat st;\n\n"
+        "   if (stat(primary_path, &st) == 0) {\n",
+        "#ifdef FD_WDDM\n"
+        "   device->has_master = false;\n"
+        "   device->has_local = false;\n"
+        "#else\n"
+        "   struct stat st;\n\n"
+        "   if (stat(primary_path, &st) == 0) {\n",
+        "src/freedreno/vulkan/tu_knl.cc: guard stat/major/minor in tu_physical_device_try_create",
+    )
+    replace_once(
+        tu_knl_cc,
+        "      result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,\n"
+        "                         \"failed to stat DRM render node %s\", path);\n"
+        "      goto out;\n"
+        "   }\n",
+        "      result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,\n"
+        "                         \"failed to stat DRM render node %s\", path);\n"
+        "      goto out;\n"
+        "   }\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl.cc: close FD_WDDM guard around stat/major/minor",
+    )
+
+    # 8d. src/freedreno/vulkan/tu_knl_drm.cc:
+    #     - 64 KiB Windows GPU VA alignment
+    #     - DRM_IOCTL_GEM_FLINK export under FD_WDDM
+    tu_drm_cc = root / "src/freedreno/vulkan/tu_knl_drm.cc"
+    replace_once(
+        tu_drm_cc,
+        "   *iova = 0;\n\n"
+        "   if (flags & TU_BO_ALLOC_NO_32B_ROLLOVER)\n"
+        "      dev->vma.nospan_shift = 32;\n"
+        "   else\n"
+        "      dev->vma.nospan_shift = 0;\n\n"
+        "   if (flags & TU_BO_ALLOC_REPLAYABLE) {\n"
+        "      if (client_iova) {\n"
+        "         if (util_vma_heap_alloc_addr(&dev->vma, client_iova, size)) {\n"
+        "            *iova = client_iova;\n"
+        "         } else {\n"
+        "            return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;\n"
+        "         }\n"
+        "      } else {\n"
+        "         /* We have to separate replayable IOVAs from ordinary one in order to\n"
+        "          * for them not to clash. The easiest way to do this is to allocate\n"
+        "          * them from the other end of the address space.\n"
+        "          */\n"
+        "         dev->vma.alloc_high = true;\n"
+        "         *iova = util_vma_heap_alloc(&dev->vma, size, MAX2(os_page_size, align));\n"
+        "      }\n"
+        "   } else {\n"
+        "      dev->vma.alloc_high = false;\n"
+        "      *iova = util_vma_heap_alloc(&dev->vma, size, MAX2(os_page_size, align));\n"
+        "   }\n",
+        "   *iova = 0;\n"
+        "   uint64_t alignment = MAX2(os_page_size, align);\n"
+        "#ifdef _WIN32\n"
+        "   /* D3D12 buffer addresses require 64 KiB alignment independently of CPU page size. */\n"
+        "   alignment = MAX2(alignment, 65536ULL);\n"
+        "#endif\n\n"
+        "   if (flags & TU_BO_ALLOC_NO_32B_ROLLOVER)\n"
+        "      dev->vma.nospan_shift = 32;\n"
+        "   else\n"
+        "      dev->vma.nospan_shift = 0;\n\n"
+        "   if (flags & TU_BO_ALLOC_REPLAYABLE) {\n"
+        "      if (client_iova) {\n"
+        "         if (util_vma_heap_alloc_addr(&dev->vma, client_iova, size)) {\n"
+        "            *iova = client_iova;\n"
+        "         } else {\n"
+        "            return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;\n"
+        "         }\n"
+        "      } else {\n"
+        "         /* We have to separate replayable IOVAs from ordinary one in order to\n"
+        "          * for them not to clash. The easiest way to do this is to allocate\n"
+        "          * them from the other end of the address space.\n"
+        "          */\n"
+        "         dev->vma.alloc_high = true;\n"
+        "         *iova = util_vma_heap_alloc(&dev->vma, size, alignment);\n"
+        "      }\n"
+        "   } else {\n"
+        "      dev->vma.alloc_high = false;\n"
+        "      *iova = util_vma_heap_alloc(&dev->vma, size, alignment);\n"
+        "   }\n",
+        "src/freedreno/vulkan/tu_knl_drm.cc: enforce 64 KiB Windows GPU VA alignment (2ca2cfd3)",
+    )
+    replace_once(
+        tu_drm_cc,
+        "int\n"
+        "tu_drm_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)\n"
+        "{\n"
+        "   int prime_fd;\n"
+        "   int ret = drmPrimeHandleToFD(dev->fd, bo->gem_handle,\n"
+        "                                DRM_CLOEXEC | DRM_RDWR, &prime_fd);\n\n"
+        "   return ret == 0 ? prime_fd : -1;\n"
+        "}\n",
+        "int\n"
+        "tu_drm_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)\n"
+        "{\n"
+        "#ifdef FD_WDDM\n"
+        "   struct drm_gem_flink flink = {};\n"
+        "   flink.handle = bo->gem_handle;\n"
+        "   if (drmIoctl(dev->fd, DRM_IOCTL_GEM_FLINK, &flink) != 0 || flink.name == 0)\n"
+        "      return -1;\n"
+        "   return (int)flink.name;\n"
+        "#else\n"
+        "   int prime_fd;\n"
+        "   int ret = drmPrimeHandleToFD(dev->fd, bo->gem_handle,\n"
+        "                                DRM_CLOEXEC | DRM_RDWR, &prime_fd);\n\n"
+        "   return ret == 0 ? prime_fd : -1;\n"
+        "#endif\n"
+        "}\n",
+        "src/freedreno/vulkan/tu_knl_drm.cc: export MSM GEM flink name under FD_WDDM",
+    )
+
+    # 8e. src/freedreno/vulkan/tu_knl_drm_msm.cc:
+    #     - KMT channel open/close
+    #     - WDDM hybrid DRM_MSM_VM_BIND sparse residency bridge (zero KMD changes needed!)
+    #     - GEM flink import + scoped zombie_vmas purge (zero vma_mutex deadlock!)
+    #     - Fix sync_types[1] when native DRM_CAP_SYNCOBJ_TIMELINE is supported
+    tu_msm_cc = root / "src/freedreno/vulkan/tu_knl_drm_msm.cc"
+    replace_once(
+        tu_msm_cc,
+        "#include \"tu_rmv.h\"\n",
+        "#include \"tu_rmv.h\"\n\n"
+        "#ifdef FD_WDDM\n"
+        "/* Adreno 740 WDDM KMD DRM_MSM_VM_BIND ABI (kmd/src/msm_drm_k.h) */\n"
+        "#define WDDM_MSM_VM_BIND_OP_MAP         1u\n"
+        "#define WDDM_MSM_VM_BIND_OP_MAP_NULL    2u\n"
+        "#define WDDM_MSM_VM_BIND_OP_UNMAP       3u\n"
+        "#define WDDM_MSM_VM_BIND_OP_RESERVE     4u\n"
+        "#define WDDM_MSM_VM_BIND_OP_RELEASE     5u\n"
+        "#define WDDM_MSM_VM_BIND_FLAG_MAP_NULL  (1u << 0)\n"
+        "#define WDDM_MSM_VM_BIND_MAX_OPS        16384u\n\n"
+        "struct wddm_drm_msm_vm_bind_op {\n"
+        "   uint32_t op;\n"
+        "   uint32_t handle;\n"
+        "   uint64_t obj_offset;\n"
+        "   uint64_t iova;\n"
+        "   uint64_t range;\n"
+        "   uint32_t flags;\n"
+        "   uint32_t pad;\n"
+        "};\n\n"
+        "struct wddm_drm_msm_vm_bind {\n"
+        "   uint32_t flags;\n"
+        "   uint32_t nr_ops;\n"
+        "   uint64_t ops;\n"
+        "   uint32_t nr_in_syncobjs;\n"
+        "   uint32_t nr_out_syncobjs;\n"
+        "   uint64_t in_syncobjs;\n"
+        "   uint64_t out_syncobjs;\n"
+        "   uint32_t syncobj_stride;\n"
+        "   uint32_t pad;\n"
+        "};\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: add WDDM KMD DRM_MSM_VM_BIND ABI structs",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   int fd = open(dev->physical_device->fd_path, O_RDWR | O_CLOEXEC);\n",
+        "#ifdef FD_WDDM\n"
+        "   int fd = fd_wddm_open_kmt();\n"
+        "#else\n"
+        "   int fd = open(dev->physical_device->fd_path, O_RDWR | O_CLOEXEC);\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: open KMT channel in msm_device_init",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   ret = tu_drm_get_param(fd, MSM_PARAM_FAULTS, &dev->fault_count);\n"
+        "   if (ret != 0) {\n"
+        "      close(fd);\n",
+        "   ret = tu_drm_get_param(fd, MSM_PARAM_FAULTS, &dev->fault_count);\n"
+        "   if (ret != 0) {\n"
+        "#ifdef FD_WDDM\n"
+        "      fd_wddm_close(fd);\n"
+        "#else\n"
+        "      close(fd);\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: use fd_wddm_close on msm_device_init error path",
+    )
+    replace_once(
+        tu_msm_cc,
+        "static void\n"
+        "msm_device_finish(struct tu_device *dev)\n"
+        "{\n"
+        "   close(dev->fd);\n"
+        "}\n",
+        "static void\n"
+        "msm_device_finish(struct tu_device *dev)\n"
+        "{\n"
+        "#ifdef FD_WDDM\n"
+        "   fd_wddm_close(dev->fd);\n"
+        "#else\n"
+        "   close(dev->fd);\n"
+        "#endif\n"
+        "}\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: close KMT channel in msm_device_finish",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   if (queue->type == TU_QUEUE_SPARSE ||\n"
+        "       dev->physical_device->has_vm_bind) {\n",
+        "#ifdef FD_WDDM\n"
+        "   if (dev->physical_device->has_vm_bind) {\n"
+        "#else\n"
+        "   if (queue->type == TU_QUEUE_SPARSE ||\n"
+        "       dev->physical_device->has_vm_bind) {\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: skip MSM_SUBMITQUEUE_VM_BIND on WDDM hybrid sparse queue",
+    )
+    replace_once(
+        tu_msm_cc,
+        "fail_gfx_syncobj:\n"
+        "   if (queue->type == TU_QUEUE_SPARSE || dev->physical_device->has_vm_bind) {\n"
+        "      drmCommandWrite(dev->fd, DRM_MSM_SUBMITQUEUE_CLOSE,\n"
+        "                      &queue->sparse_queue_id, sizeof(uint32_t));\n"
+        "   }\n",
+        "fail_gfx_syncobj:\n"
+        "   if (queue->sparse_queue_id) {\n"
+        "      drmCommandWrite(dev->fd, DRM_MSM_SUBMITQUEUE_CLOSE,\n"
+        "                      &queue->sparse_queue_id, sizeof(uint32_t));\n"
+        "   }\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: guard sparse_queue_id close on error path",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   /* lseek() to get the real size */\n"
+        "   off_t real_size = lseek(prime_fd, 0, SEEK_END);\n"
+        "   lseek(prime_fd, 0, SEEK_SET);\n"
+        "   if (real_size < 0 || static_cast<uint64_t>(real_size) < size)\n"
+        "      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);\n\n"
+        "   /* iova allocation needs to consider the object's *real* size: */\n"
+        "   size = real_size;\n\n"
+        "   /* Importing the same dmabuf several times would yield the same\n"
+        "    * gem_handle. Thus there could be a race when destroying\n"
+        "    * BO and importing the same dmabuf from different threads.\n"
+        "    * We must not permit the creation of dmabuf BO and its release\n"
+        "    * to happen in parallel.\n"
+        "    */\n"
+        "   u_rwlock_wrlock(&dev->dma_bo_lock);\n\n"
+        "   uint32_t gem_handle;\n"
+        "   int ret = drmPrimeFDToHandle(dev->fd, prime_fd,\n"
+        "                                &gem_handle);\n"
+        "   if (ret) {\n"
+        "      u_rwlock_wrunlock(&dev->dma_bo_lock);\n"
+        "      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);\n"
+        "   }\n",
+        "   uint32_t gem_handle = 0;\n"
+        "#ifdef FD_WDDM\n"
+        "   uint32_t gem_name = (static_cast<uint32_t>(prime_fd) & 0x40000000u)\n"
+        "                          ? (static_cast<uint32_t>(prime_fd) & 0x3fffffffu)\n"
+        "                          : static_cast<uint32_t>(prime_fd);\n"
+        "   if (gem_name == 0)\n"
+        "      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);\n\n"
+        "   u_rwlock_wrlock(&dev->dma_bo_lock);\n\n"
+        "   struct drm_gem_open open_arg = {};\n"
+        "   open_arg.name = gem_name;\n"
+        "   if (drmIoctl(dev->fd, DRM_IOCTL_GEM_OPEN, &open_arg) != 0 ||\n"
+        "       open_arg.handle == 0) {\n"
+        "      u_rwlock_wrunlock(&dev->dma_bo_lock);\n"
+        "      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);\n"
+        "   }\n"
+        "   gem_handle = open_arg.handle;\n"
+        "   struct tu_bo *check_bo = tu_device_lookup_bo(dev, gem_handle);\n"
+        "   if (!check_bo || open_arg.size == 0 || open_arg.size < size) {\n"
+        "      bool in_zombie = false;\n"
+        "      if (dev->physical_device->has_set_iova && !dev->physical_device->has_vm_bind) {\n"
+        "         msm_vma_lock(dev);\n"
+        "         struct tu_zombie_vma *zvma;\n"
+        "         u_vector_foreach (zvma, &dev->zombie_vmas) {\n"
+        "            if (zvma->gem_handle == gem_handle) {\n"
+        "               in_zombie = true;\n"
+        "               break;\n"
+        "            }\n"
+        "         }\n"
+        "         msm_vma_unlock(dev);\n"
+        "      }\n"
+        "      if ((!check_bo || check_bo->refcnt == 0) && !in_zombie)\n"
+        "         msm_common_gem_close(dev->fd, gem_handle);\n"
+        "      u_rwlock_wrunlock(&dev->dma_bo_lock);\n"
+        "      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);\n"
+        "   }\n"
+        "   if (check_bo->refcnt == 0 && dev->physical_device->has_set_iova &&\n"
+        "       !dev->physical_device->has_vm_bind) {\n"
+        "      msm_vma_lock(dev);\n"
+        "      struct tu_zombie_vma *zvma;\n"
+        "      u_vector_foreach (zvma, &dev->zombie_vmas) {\n"
+        "         if (zvma->gem_handle == gem_handle) {\n"
+        "            if (dev->queues[0] && dev->queue_count[0] > 0 && zvma->fence > 0)\n"
+        "               tu_wait_fence(dev, dev->queues[0]->msm_queue_id, zvma->fence, 3000000000);\n"
+        "            struct drm_msm_gem_info zreq = {};\n"
+        "            zreq.handle = gem_handle;\n"
+        "            zreq.info = MSM_INFO_SET_IOVA;\n"
+        "            zreq.value = 0;\n"
+        "            drmCommandWriteRead(dev->fd, DRM_MSM_GEM_INFO, &zreq, sizeof(zreq));\n"
+        "            if (zvma->iova && zvma->size)\n"
+        "               util_vma_heap_free(&dev->vma, zvma->iova, zvma->size);\n"
+        "            zvma->gem_handle = 0;\n"
+        "         }\n"
+        "      }\n"
+        "      msm_vma_unlock(dev);\n"
+        "   }\n"
+        "   size = open_arg.size;\n"
+        "#else\n"
+        "   /* lseek() to get the real size */\n"
+        "   off_t real_size = lseek(prime_fd, 0, SEEK_END);\n"
+        "   lseek(prime_fd, 0, SEEK_SET);\n"
+        "   if (real_size < 0 || static_cast<uint64_t>(real_size) < size)\n"
+        "      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);\n\n"
+        "   /* iova allocation needs to consider the object's *real* size: */\n"
+        "   size = real_size;\n\n"
+        "   /* Importing the same dmabuf several times would yield the same\n"
+        "    * gem_handle. Thus there could be a race when destroying\n"
+        "    * BO and importing the same dmabuf from different threads.\n"
+        "    * We must not permit the creation of dmabuf BO and its release\n"
+        "    * to happen in parallel.\n"
+        "    */\n"
+        "   u_rwlock_wrlock(&dev->dma_bo_lock);\n\n"
+        "   int ret = drmPrimeFDToHandle(dev->fd, prime_fd,\n"
+        "                                &gem_handle);\n"
+        "   if (ret) {\n"
+        "      u_rwlock_wrunlock(&dev->dma_bo_lock);\n"
+        "      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);\n"
+        "   }\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: WDDM GEM flink import + deadlock-safe zombie_vmas purge",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   out_vma->msm.size = size;\n\n"
+        "   result = tu_allocate_iova(dev, 0, size, align, client_iova, bo_flags,\n"
+        "                             &out_vma->msm.iova);\n\n"
+        "   if (result != VK_SUCCESS)\n"
+        "      return result;\n\n"
+        "   if (flags & TU_SPARSE_VMA_MAP_ZERO) {\n"
+        "      assert(dev->physical_device->has_vm_bind);\n"
+        "      result = tu_map_vm_bind(dev, MSM_VM_BIND_OP_MAP_NULL, 0,\n"
+        "                              out_vma->msm.iova, 0, 0, size);\n"
+        "   }\n",
+        "   out_vma->msm.wddm_reserved = false;\n"
+        "#ifdef FD_WDDM\n"
+        "   bool wddm_sparse = !dev->physical_device->has_vm_bind && base &&\n"
+        "      (base->type == VK_OBJECT_TYPE_BUFFER || base->type == VK_OBJECT_TYPE_IMAGE);\n"
+        "   if (wddm_sparse) {\n"
+        "      size = align64(size, 65536ULL);\n"
+        "      align = MAX2(align, 65536ULL);\n"
+        "   }\n"
+        "#endif\n"
+        "   out_vma->msm.size = size;\n\n"
+        "   result = tu_allocate_iova(dev, 0, size, align, client_iova, bo_flags,\n"
+        "                             &out_vma->msm.iova);\n\n"
+        "   if (result != VK_SUCCESS)\n"
+        "      return result;\n\n"
+        "#ifdef FD_WDDM\n"
+        "   if (wddm_sparse) {\n"
+        "      struct wddm_drm_msm_vm_bind_op op = {};\n"
+        "      op.op = WDDM_MSM_VM_BIND_OP_RESERVE;\n"
+        "      op.iova = out_vma->msm.iova;\n"
+        "      op.range = size;\n"
+        "      op.flags = (flags & TU_SPARSE_VMA_MAP_ZERO) ? WDDM_MSM_VM_BIND_FLAG_MAP_NULL : 0u;\n"
+        "      struct wddm_drm_msm_vm_bind req = {};\n"
+        "      req.nr_ops = 1;\n"
+        "      req.ops = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&op));\n"
+        "      if (drmCommandWriteRead(dev->fd, DRM_MSM_VM_BIND, &req, sizeof(req)) != 0) {\n"
+        "         tu_free_iova(dev, out_vma->msm.iova, size);\n"
+        "         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);\n"
+        "      }\n"
+        "      out_vma->msm.wddm_reserved = true;\n"
+        "   } else\n"
+        "#endif\n"
+        "   if (flags & TU_SPARSE_VMA_MAP_ZERO) {\n"
+        "      assert(dev->physical_device->has_vm_bind);\n"
+        "      result = tu_map_vm_bind(dev, MSM_VM_BIND_OP_MAP_NULL, 0,\n"
+        "                              out_vma->msm.iova, 0, 0, size);\n"
+        "   }\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: WDDM sparse VMA OP_RESERVE in msm_sparse_vma_init",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   if (dev->physical_device->has_vm_bind) {\n"
+        "      tu_map_vm_bind(dev, MSM_VM_BIND_OP_UNMAP, 0, vma->msm.iova, 0, 0,\n"
+        "                     vma->msm.size);\n"
+        "   }\n",
+        "   if (dev->physical_device->has_vm_bind) {\n"
+        "      tu_map_vm_bind(dev, MSM_VM_BIND_OP_UNMAP, 0, vma->msm.iova, 0, 0,\n"
+        "                     vma->msm.size);\n"
+        "   }\n"
+        "#ifdef FD_WDDM\n"
+        "   else if (vma->msm.wddm_reserved) {\n"
+        "      struct wddm_drm_msm_vm_bind_op op = {};\n"
+        "      op.op = WDDM_MSM_VM_BIND_OP_RELEASE;\n"
+        "      op.iova = vma->msm.iova;\n"
+        "      op.range = vma->msm.size;\n"
+        "      struct wddm_drm_msm_vm_bind req = {};\n"
+        "      req.nr_ops = 1;\n"
+        "      req.ops = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&op));\n"
+        "      drmCommandWriteRead(dev->fd, DRM_MSM_VM_BIND, &req, sizeof(req));\n"
+        "      vma->msm.wddm_reserved = false;\n"
+        "   }\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: WDDM sparse VMA OP_RELEASE in msm_sparse_vma_finish",
+    )
+    replace_once(
+        tu_msm_cc,
+        "      if (nr_ops > 1)\n"
+        "         qsort(submit->binds.data, nr_ops, sizeof(struct drm_msm_vm_bind_op),\n"
+        "               compare_binds);\n\n"
+        "      u_rwlock_rdlock(&queue->device->vm_bind_fence_lock);\n",
+        "      if (nr_ops > 1)\n"
+        "         qsort(submit->binds.data, nr_ops, sizeof(struct drm_msm_vm_bind_op),\n"
+        "               compare_binds);\n\n"
+        "#ifdef FD_WDDM\n"
+        "      if (!has_vm_bind) {\n"
+        "         ret = 0;\n"
+        "         if (nr_ops == 0) {\n"
+        "            struct wddm_drm_msm_vm_bind wreq = {};\n"
+        "            wreq.nr_in_syncobjs = wait_count + extra_wait_count;\n"
+        "            wreq.nr_out_syncobjs = signal_count + extra_signal_count;\n"
+        "            wreq.in_syncobjs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(in_syncobjs));\n"
+        "            wreq.out_syncobjs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out_syncobjs));\n"
+        "            wreq.syncobj_stride = sizeof(struct drm_msm_syncobj);\n"
+        "            ret = drmCommandWriteRead(queue->device->fd, DRM_MSM_VM_BIND, &wreq, sizeof(wreq));\n"
+        "         } else {\n"
+        "            struct drm_msm_vm_bind_op *raw_ops =\n"
+        "               static_cast<struct drm_msm_vm_bind_op *>(submit->binds.data);\n"
+        "            struct wddm_drm_msm_vm_bind_op *wops =\n"
+        "               static_cast<struct wddm_drm_msm_vm_bind_op *>(vk_alloc(\n"
+        "                  &queue->device->vk.alloc,\n"
+        "                  MIN2(nr_ops, WDDM_MSM_VM_BIND_MAX_OPS) * sizeof(*wops), 8,\n"
+        "                  VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));\n"
+        "            if (!wops) {\n"
+        "               result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);\n"
+        "               goto fail_submit;\n"
+        "            }\n"
+        "            for (unsigned off = 0; off < nr_ops; off += WDDM_MSM_VM_BIND_MAX_OPS) {\n"
+        "               unsigned chunk = MIN2(nr_ops - off, WDDM_MSM_VM_BIND_MAX_OPS);\n"
+        "               for (unsigned j = 0; j < chunk; j++) {\n"
+        "                  const struct drm_msm_vm_bind_op *src = &raw_ops[off + j];\n"
+        "                  wops[j].op = (src->op == MSM_VM_BIND_OP_UNMAP)\n"
+        "                     ? WDDM_MSM_VM_BIND_OP_UNMAP : src->op;\n"
+        "                  wops[j].handle = src->handle;\n"
+        "                  wops[j].obj_offset = src->obj_offset;\n"
+        "                  wops[j].iova = src->iova;\n"
+        "                  wops[j].range = src->range;\n"
+        "                  wops[j].flags = 0;\n"
+        "                  wops[j].pad = 0;\n"
+        "               }\n"
+        "               struct wddm_drm_msm_vm_bind wreq = {};\n"
+        "               wreq.nr_ops = chunk;\n"
+        "               wreq.ops = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(wops));\n"
+        "               if (off == 0) {\n"
+        "                  wreq.nr_in_syncobjs = wait_count + extra_wait_count;\n"
+        "                  wreq.in_syncobjs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(in_syncobjs));\n"
+        "               }\n"
+        "               if (off + chunk >= nr_ops) {\n"
+        "                  wreq.nr_out_syncobjs = signal_count + extra_signal_count;\n"
+        "                  wreq.out_syncobjs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out_syncobjs));\n"
+        "               }\n"
+        "               wreq.syncobj_stride = sizeof(struct drm_msm_syncobj);\n"
+        "               ret = drmCommandWriteRead(queue->device->fd, DRM_MSM_VM_BIND, &wreq, sizeof(wreq));\n"
+        "               if (ret)\n"
+        "                  break;\n"
+        "            }\n"
+        "            vk_free(&queue->device->vk.alloc, wops);\n"
+        "         }\n"
+        "      } else {\n"
+        "#endif\n"
+        "      u_rwlock_rdlock(&queue->device->vm_bind_fence_lock);\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: WDDM chunked DRM_MSM_VM_BIND sparse submit path",
+    )
+    replace_once(
+        tu_msm_cc,
+        "            u_rwlock_rdunlock(&queue->device->vm_bind_fence_lock);\n"
+        "         }\n"
+        "      }\n"
+        "   } else {\n",
+        "            u_rwlock_rdunlock(&queue->device->vm_bind_fence_lock);\n"
+        "         }\n"
+        "      }\n"
+        "#ifdef FD_WDDM\n"
+        "      }\n"
+        "#endif\n"
+        "   } else {\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: close FD_WDDM else block in msm_queue_submit",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   device->has_vm_bind = tu_try_enable_vm_bind(fd) == 0;\n"
+        "   device->has_sparse = device->has_vm_bind;\n",
+        "#ifdef FD_WDDM\n"
+        "   /* Keep Linux sync_file-based VM_BIND mode disabled on Windows; WDDM KMD\n"
+        "    * provides hybrid sparse VM_BIND alongside MSM_INFO_SET_IOVA + bo_list.\n"
+        "    */\n"
+        "   device->has_vm_bind = false;\n"
+        "   device->has_sparse = false;\n"
+        "#else\n"
+        "   device->has_vm_bind = tu_try_enable_vm_bind(fd) == 0;\n"
+        "   device->has_sparse = device->has_vm_bind;\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: keep Linux sync_file VM_BIND off on WDDM",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   device->has_sparse_prr = tu_drm_get_param_or(fd, MSM_PARAM_HAS_PRR, &val, false);\n",
+        "   device->has_sparse_prr = tu_drm_get_param_or(fd, MSM_PARAM_HAS_PRR, &val, false);\n"
+        "#ifdef FD_WDDM\n"
+        "   device->has_sparse = device->has_set_iova && device->has_sparse_prr;\n"
+        "   if (!device->has_sparse)\n"
+        "      device->has_sparse_prr = false;\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: enable WDDM hybrid sparse binding & PRR residency",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   device->syncobj_type = vk_drm_syncobj_get_type(fd);\n\n"
+        "   /* msm didn't expose DRM_CAP_SYNCOBJ_TIMELINE until kernel 6.15, so emulate timeline\n"
+        "    * semaphores if necessary.\n"
+        "    */\n"
+        "   if (!(device->syncobj_type.features & VK_SYNC_FEATURE_TIMELINE))\n"
+        "      device->timeline_type = vk_sync_timeline_get_type(&device->syncobj_type);\n\n"
+        "   device->sync_types[0] = &device->syncobj_type;\n"
+        "   device->sync_types[1] = &device->timeline_type.sync;\n"
+        "   device->sync_types[2] = NULL;\n",
+        "   device->syncobj_type = vk_drm_syncobj_get_type(fd);\n"
+        "   device->sync_types[0] = &device->syncobj_type;\n\n"
+        "   /* msm didn't expose DRM_CAP_SYNCOBJ_TIMELINE until kernel 6.15, so emulate timeline\n"
+        "    * semaphores if necessary.\n"
+        "    */\n"
+        "   if (!(device->syncobj_type.features & VK_SYNC_FEATURE_TIMELINE)) {\n"
+        "      device->timeline_type = vk_sync_timeline_get_type(&device->syncobj_type);\n"
+        "      device->sync_types[1] = &device->timeline_type.sync;\n"
+        "      device->sync_types[2] = NULL;\n"
+        "   } else {\n"
+        "      device->sync_types[1] = NULL;\n"
+        "   }\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: fix sync_types[1] when native timeline syncobjs are supported",
+    )
+
+    # =========================================================================
+    # 9. tu_device.h & tu_device.cc:
+    #    - TU_BORDER_COLOR_COUNT 8192 (bb40e8a9)
+    #    - VK_KHR_win32_surface + VK_KHR_external_memory_win32 (OPAQUE_WIN32_KMT_BIT)
+    #    - VK_EXT_image_sliced_view_of_3d (4e18490c)
+    #    - Adreno 740 sparseResidencyImage2D on FD_WDDM
+    #    - makedev() guard, fd_wddm_close(), KMD softCap heap size
+    # =========================================================================
+    replace_once(
+        root / "src/freedreno/vulkan/tu_device.h",
+        "#define TU_BORDER_COLOR_COUNT 4096\n",
+        "#define TU_BORDER_COLOR_COUNT 8192\n",
+        "src/freedreno/vulkan/tu_device.h: increase TU_BORDER_COLOR_COUNT to 8192 (bb40e8a9)",
+    )
+
+    tu_dev_cc = root / "src/freedreno/vulkan/tu_device.cc"
+    replace_once(
+        tu_dev_cc,
+        "#ifndef VK_USE_PLATFORM_WIN32_KHR\n"
+        "   .EXT_headless_surface                = true,\n"
+        "#endif\n",
+        "#ifdef VK_USE_PLATFORM_WIN32_KHR\n"
+        "   .KHR_win32_surface                   = true,\n"
+        "#else\n"
+        "   .EXT_headless_surface                = true,\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: advertise VK_KHR_win32_surface on Windows",
+    )
+    replace_once(
+        tu_dev_cc,
+        "      .KHR_external_memory_fd = true,\n",
+        "      .KHR_external_memory_fd = true,\n"
+        "#ifdef VK_USE_PLATFORM_WIN32_KHR\n"
+        "      .KHR_external_memory_win32 = true,\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: advertise VK_KHR_external_memory_win32 on Windows",
+    )
+    replace_once(
+        tu_dev_cc,
+        "      .EXT_image_robustness = true,\n"
+        "      .EXT_image_view_min_lod = true,\n",
+        "      .EXT_image_robustness = true,\n"
+        "      .EXT_image_sliced_view_of_3d = true,\n"
+        "      .EXT_image_view_min_lod = true,\n",
+        "src/freedreno/vulkan/tu_device.cc: advertise VK_EXT_image_sliced_view_of_3d (4e18490c)",
+    )
+    replace_once(
+        tu_dev_cc,
+        "   features->sparseResidencyImage2D = pdevice->has_sparse_prr &&\n"
+        "      pdevice->info->props.ubwc_all_formats_compatible;\n",
+        "#ifdef FD_WDDM\n"
+        "   features->sparseResidencyImage2D = pdevice->has_sparse_prr;\n"
+        "#else\n"
+        "   features->sparseResidencyImage2D = pdevice->has_sparse_prr &&\n"
+        "      pdevice->info->props.ubwc_all_formats_compatible;\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: enable sparseResidencyImage2D on Adreno 740 WDDM PRR",
+    )
+    replace_once(
+        tu_dev_cc,
+        "   /* VK_EXT_image_2d_view_of_3d  */\n"
+        "   features->image2DViewOf3D = true;\n"
+        "   features->sampler2DViewOf3D = true;\n",
+        "   /* VK_EXT_image_2d_view_of_3d  */\n"
+        "   features->image2DViewOf3D = true;\n"
+        "   features->sampler2DViewOf3D = true;\n\n"
+        "   /* VK_EXT_image_sliced_view_of_3d */\n"
+        "   features->imageSlicedViewOf3D = true;\n",
+        "src/freedreno/vulkan/tu_device.cc: enable features->imageSlicedViewOf3D (4e18490c)",
+    )
+    replace_once(
+        tu_dev_cc,
+        "   device->memory_budget = vk_memory_budget_acquire(\n"
+        "      makedev(device->local_major, device->local_minor));\n",
+        "#ifdef FD_WDDM\n"
+        "   device->memory_budget = vk_memory_budget_acquire(0);\n"
+        "#else\n"
+        "   device->memory_budget = vk_memory_budget_acquire(\n"
+        "      makedev(device->local_major, device->local_minor));\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: avoid POSIX makedev() in vk_memory_budget_acquire on FD_WDDM",
+    )
+    replace_once(
+        tu_dev_cc,
+        "   close(device->local_fd);\n",
+        "#ifdef FD_WDDM\n"
+        "   fd_wddm_close(device->local_fd);\n"
+        "#else\n"
+        "   close(device->local_fd);\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: use fd_wddm_close(device->local_fd) on FD_WDDM",
+    )
+    replace_once(
+        tu_dev_cc,
+        "uint64_t\n"
+        "tu_get_system_heap_size(struct tu_physical_device *physical_device)\n"
+        "{\n"
+        "   float *percent = &physical_device->instance->drirc.misc.heap_memory_percent;\n\n"
+        "   uint64_t available_ram = os_get_gpu_heap_size(*percent, percent);\n"
+        "   assert(available_ram);\n\n"
+        "   if (physical_device->va_size)\n"
+        "      available_ram = MIN2(available_ram, physical_device->va_size);\n\n"
+        "   return available_ram;\n"
+        "}\n",
+        "uint64_t\n"
+        "tu_get_system_heap_size(struct tu_physical_device *physical_device)\n"
+        "{\n"
+        "#if DETECT_OS_WINDOWS\n"
+        "   /* Match Adreno 740 KMD MsmMaxBoBytes() softCap (50% RAM, min 1536 MiB,\n"
+        "    * minus 256 MiB headroom) so Vulkan/D3D12 apps never overshoot KMD budget.\n"
+        "    */\n"
+        "   uint64_t total_ram = 0;\n"
+        "   uint64_t available_ram = 0;\n"
+        "   if (os_get_total_physical_memory(&total_ram) && total_ram > 0) {\n"
+        "      uint64_t soft_cap = total_ram / 2;\n"
+        "      if (soft_cap < 1536ULL * 1024ULL * 1024ULL)\n"
+        "         soft_cap = 1536ULL * 1024ULL * 1024ULL;\n"
+        "      available_ram = (soft_cap > 256ULL * 1024ULL * 1024ULL)\n"
+        "         ? (soft_cap - 256ULL * 1024ULL * 1024ULL) : soft_cap;\n"
+        "   } else {\n"
+        "      available_ram = 1280ULL * 1024ULL * 1024ULL;\n"
+        "   }\n"
+        "#else\n"
+        "   float *percent = &physical_device->instance->drirc.misc.heap_memory_percent;\n\n"
+        "   uint64_t available_ram = os_get_gpu_heap_size(*percent, percent);\n"
+        "   assert(available_ram);\n"
+        "#endif\n\n"
+        "   if (physical_device->va_size)\n"
+        "      available_ram = MIN2(available_ram, physical_device->va_size);\n\n"
+        "   return available_ram;\n"
+        "}\n",
+        "src/freedreno/vulkan/tu_device.cc: align Windows Vulkan heap size with KMD softCap",
+    )
+    replace_once(
+        tu_dev_cc,
+        "   const VkImportMemoryFdInfoKHR *fd_info =\n"
+        "      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);\n\n"
+        "   const uint64_t alignment = mem->vk.alignment;\n\n"
+        "   if (fd_info && fd_info->handleType) {\n",
+        "   const VkImportMemoryFdInfoKHR *fd_info =\n"
+        "      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);\n"
+        "#ifdef VK_USE_PLATFORM_WIN32_KHR\n"
+        "   const VkImportMemoryWin32HandleInfoKHR *win32_info =\n"
+        "      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);\n"
+        "#endif\n\n"
+        "   const uint64_t alignment = mem->vk.alignment;\n\n"
+        "   if (fd_info && fd_info->handleType) {\n",
+        "src/freedreno/vulkan/tu_device.cc: parse VkImportMemoryWin32HandleInfoKHR in tu_AllocateMemory",
+    )
+    replace_once(
+        tu_dev_cc,
+        "      if (result == VK_SUCCESS) {\n"
+        "         /* take ownership and close the fd */\n"
+        "         close(fd_info->fd);\n"
+        "      }\n"
+        "   } else if (mem->vk.ahardware_buffer) {\n",
+        "      if (result == VK_SUCCESS) {\n"
+        "#ifndef FD_WDDM\n"
+        "         /* take ownership and close the fd */\n"
+        "         close(fd_info->fd);\n"
+        "#endif\n"
+        "      }\n"
+        "#ifdef VK_USE_PLATFORM_WIN32_KHR\n"
+        "   } else if (win32_info && win32_info->handleType) {\n"
+        "      uintptr_t raw_handle = reinterpret_cast<uintptr_t>(win32_info->handle);\n"
+        "      if (win32_info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT ||\n"
+        "          raw_handle == 0 || raw_handle > 0x3fffffffu) {\n"
+        "         result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);\n"
+        "      } else {\n"
+        "         result = tu_bo_init_dmabuf(device, &mem->bo,\n"
+        "                                    pAllocateInfo->allocationSize,\n"
+        "                                    alignment, alloc_flags,\n"
+        "                                    static_cast<int>(static_cast<uint32_t>(raw_handle)));\n"
+        "      }\n"
+        "#endif\n"
+        "   } else if (mem->vk.ahardware_buffer) {\n",
+        "src/freedreno/vulkan/tu_device.cc: import OPAQUE_WIN32_KMT handle & skip close() on FD_WDDM",
+    )
+    replace_once(
+        tu_dev_cc,
+        "      const VkExportMemoryAllocateInfo *export_info =\n"
+        "         vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);\n"
+        "      if (export_info && (export_info->handleTypes &\n"
+        "                          (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |\n"
+        "                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)))\n"
+        "         alloc_flags |= TU_BO_ALLOC_SHAREABLE;\n",
+        "      const VkExportMemoryAllocateInfo *export_info =\n"
+        "         vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);\n"
+        "      if (export_info && (export_info->handleTypes &\n"
+        "                          (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |\n"
+        "                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT\n"
+        "#ifdef VK_USE_PLATFORM_WIN32_KHR\n"
+        "                           | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT\n"
+        "#endif\n"
+        "                           )))\n"
+        "         alloc_flags |= TU_BO_ALLOC_SHAREABLE;\n",
+        "src/freedreno/vulkan/tu_device.cc: mark OPAQUE_WIN32_KMT exported allocations shareable",
+    )
+    replace_once(
+        tu_dev_cc,
+        "VKAPI_ATTR VkResult VKAPI_CALL\n"
+        "tu_GetMemoryFdPropertiesKHR(VkDevice _device,\n"
+        "                            VkExternalMemoryHandleTypeFlagBits handleType,\n"
+        "                            int fd,\n"
+        "                            VkMemoryFdPropertiesKHR *pMemoryFdProperties)\n"
+        "{\n"
+        "   VK_FROM_HANDLE(tu_device, device, _device);\n"
+        "   assert(handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);\n"
+        "   pMemoryFdProperties->memoryTypeBits =\n"
+        "      (1 << device->physical_device->memory.non_lazy_type_count) - 1;\n"
+        "   return VK_SUCCESS;\n"
+        "}\n",
+        "VKAPI_ATTR VkResult VKAPI_CALL\n"
+        "tu_GetMemoryFdPropertiesKHR(VkDevice _device,\n"
+        "                            VkExternalMemoryHandleTypeFlagBits handleType,\n"
+        "                            int fd,\n"
+        "                            VkMemoryFdPropertiesKHR *pMemoryFdProperties)\n"
+        "{\n"
+        "   VK_FROM_HANDLE(tu_device, device, _device);\n"
+        "   assert(handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);\n"
+        "   pMemoryFdProperties->memoryTypeBits =\n"
+        "      (1 << device->physical_device->memory.non_lazy_type_count) - 1;\n"
+        "   return VK_SUCCESS;\n"
+        "}\n\n"
+        "#ifdef VK_USE_PLATFORM_WIN32_KHR\n"
+        "VKAPI_ATTR VkResult VKAPI_CALL\n"
+        "tu_GetMemoryWin32HandleKHR(VkDevice _device,\n"
+        "                           const VkMemoryGetWin32HandleInfoKHR *pGetWin32HandleInfo,\n"
+        "                           HANDLE *pHandle)\n"
+        "{\n"
+        "   VK_FROM_HANDLE(tu_device, device, _device);\n"
+        "   VK_FROM_HANDLE(tu_device_memory, memory, pGetWin32HandleInfo->memory);\n\n"
+        "   if (pGetWin32HandleInfo->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT)\n"
+        "      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);\n"
+        "   if (!memory || !memory->bo)\n"
+        "      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);\n\n"
+        "   int flink_name = tu_bo_export_dmabuf(device, memory->bo);\n"
+        "   if (flink_name <= 0)\n"
+        "      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);\n\n"
+        "   *pHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(static_cast<uint32_t>(flink_name)));\n\n"
+        "   if (memory->image) {\n"
+        "      struct fdl_layout *l = &memory->image->layout[0];\n"
+        "      uint64_t modifier = DRM_FORMAT_MOD_LINEAR;\n"
+        "      if (l->ubwc)\n"
+        "         modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;\n"
+        "      else if (l->tile_mode == 2)\n"
+        "         modifier = DRM_FORMAT_MOD_QCOM_TILED2;\n"
+        "      else if (l->tile_mode == 3)\n"
+        "         modifier = DRM_FORMAT_MOD_QCOM_TILED3;\n"
+        "      struct fdl_metadata metadata = { .modifier = modifier };\n"
+        "      tu_bo_set_metadata(device, memory->bo, &metadata, sizeof(metadata));\n"
+        "   }\n"
+        "   return VK_SUCCESS;\n"
+        "}\n\n"
+        "VKAPI_ATTR VkResult VKAPI_CALL\n"
+        "tu_GetMemoryWin32HandlePropertiesKHR(VkDevice _device,\n"
+        "                                     VkExternalMemoryHandleTypeFlagBits handleType,\n"
+        "                                     HANDLE handle,\n"
+        "                                     VkMemoryWin32HandlePropertiesKHR *pMemoryWin32HandleProperties)\n"
+        "{\n"
+        "   VK_FROM_HANDLE(tu_device, device, _device);\n"
+        "   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT || handle == NULL)\n"
+        "      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);\n"
+        "   pMemoryWin32HandleProperties->memoryTypeBits =\n"
+        "      (1u << device->physical_device->memory.non_lazy_type_count) - 1u;\n"
+        "   return VK_SUCCESS;\n"
+        "}\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: implement tu_GetMemoryWin32HandleKHR & PropertiesKHR",
+    )
+
+    # =========================================================================
+    # 10. tu_formats.cc & tu_buffer.cc: OPAQUE_WIN32_KMT + WDDM sparse format
+    # =========================================================================
+    tu_formats_cc = root / "src/freedreno/vulkan/tu_formats.cc"
+    replace_once(
+        tu_formats_cc,
+        "   if (info->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {\n"
+        "      if (!(physical_device->has_sparse_prr && physical_device->info->props.ubwc_all_formats_compatible))\n"
+        "         return tu_image_unsupported_format(pImageFormatProperties);\n",
+        "   if (info->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {\n"
+        "#ifdef FD_WDDM\n"
+        "      if (!physical_device->has_sparse_prr)\n"
+        "         return tu_image_unsupported_format(pImageFormatProperties);\n"
+        "#else\n"
+        "      if (!(physical_device->has_sparse_prr && physical_device->info->props.ubwc_all_formats_compatible))\n"
+        "         return tu_image_unsupported_format(pImageFormatProperties);\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_formats.cc: allow 2D sparse residency on Adreno 740 WDDM PRR",
+    )
+    replace_once(
+        tu_formats_cc,
+        "   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:\n",
+        "#ifdef VK_USE_PLATFORM_WIN32_KHR\n"
+        "   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:\n"
+        "      if (pImageFormatInfo->type != VK_IMAGE_TYPE_2D)\n"
+        "         return vk_errorf(physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,\n"
+        "                          \"OPAQUE_WIN32_KMT unsupported for VkImageType(%d)\",\n"
+        "                          pImageFormatInfo->type);\n"
+        "      flags = VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |\n"
+        "              VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |\n"
+        "              VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;\n"
+        "      compat_flags = export_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;\n"
+        "      break;\n"
+        "#endif\n"
+        "   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:\n",
+        "src/freedreno/vulkan/tu_formats.cc: advertise OPAQUE_WIN32_KMT external image format support",
+    )
+
+    replace_once(
+        root / "src/freedreno/vulkan/tu_buffer.cc",
+        "   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:\n"
+        "      flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;\n"
+        "      compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;\n"
+        "      break;\n",
+        "   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:\n"
+        "      flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;\n"
+        "      compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;\n"
+        "      break;\n"
+        "#ifdef VK_USE_PLATFORM_WIN32_KHR\n"
+        "   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:\n"
+        "      flags = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |\n"
+        "              VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;\n"
+        "      compat_flags = export_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;\n"
+        "      break;\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_buffer.cc: advertise OPAQUE_WIN32_KMT external buffer support",
+    )
+
+    # =========================================================================
+    # 11. VK_EXT_image_sliced_view_of_3d (4e18490c) + tu_image.cc WDDM guards
+    # =========================================================================
+    replace_once(
+        root / "src/freedreno/fdl/freedreno_layout.h",
+        "   uint32_t base_array_layer;\n"
+        "   uint32_t layer_count;\n"
+        "   float min_lod_clamp;\n",
+        "   uint32_t base_array_layer;\n"
+        "   uint32_t layer_count;\n"
+        "   uint32_t storage_z_slice_offset;\n"
+        "   uint32_t storage_z_slice_count;\n"
+        "   float min_lod_clamp;\n",
+        "src/freedreno/fdl/freedreno_layout.h: add storage_z_slice_offset/count to fdl_view_args (4e18490c)",
+    )
+    replace_once(
+        root / "src/freedreno/fdl/fd6_view.cc",
+        "   memset(view->storage_descriptor, 0, sizeof(view->storage_descriptor));\n\n"
+        "   if (CHIP <= A7XX) {\n"
+        "      view->storage_descriptor[0] =\n"
+        "         A6XX_TEX_MEMOBJ_0_FMT(storage_format) |\n"
+        "         COND(util_format_is_srgb(args->format), A6XX_TEX_MEMOBJ_0_SRGB) |\n"
+        "         fdl6_texswiz<CHIP>(args, has_z24uint_s8uint) |\n"
+        "         A6XX_TEX_MEMOBJ_0_TILE_MODE(tile_mode) |\n"
+        "         A6XX_TEX_MEMOBJ_0_SWAP(color_swap);\n"
+        "      view->storage_descriptor[1] = view->descriptor[1];\n"
+        "      view->storage_descriptor[2] =\n"
+        "         A6XX_TEX_MEMOBJ_2_PITCH(pitch) |\n"
+        "         A6XX_TEX_MEMOBJ_2_TYPE(fdl6_tex_type(args->type, true));\n"
+        "      view->storage_descriptor[3] = view->descriptor[3];\n"
+        "      view->storage_descriptor[4] = base_addr[0];\n"
+        "      view->storage_descriptor[5] = (base_addr[0] >> 32) | A6XX_TEX_MEMOBJ_5_DEPTH(storage_depth);\n"
+        "      for (unsigned i = 6; i <= 10; i++)\n"
+        "         view->storage_descriptor[i] = view->descriptor[i];\n"
+        "   } else if (CHIP >= A8XX) {\n"
+        "      memcpy(view->storage_descriptor, view->descriptor, sizeof(view->storage_descriptor));\n\n"
+        "      uint32_t *descriptor = view->storage_descriptor;\n\n"
+        "      descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(base_addr[0] >> 32) |\n"
+        "                      A8XX_TEX_MEMOBJ_1_TYPE(fdl6_tex_type(args->type, true)) |\n"
+        "                      A8XX_TEX_MEMOBJ_1_DEPTH(storage_depth);\n"
+        "      descriptor[3] = A8XX_TEX_MEMOBJ_3_FMT(storage_format) |\n"
+        "                      A8XX_TEX_MEMOBJ_3_SWAP(swap) |\n"
+        "                      fdl6_texswiz<CHIP>(args, has_z24uint_s8uint);\n"
+        "   }\n",
+        "   uint64_t storage_base_addr = base_addr[0];\n"
+        "   uint64_t storage_ubwc_addr = base_addr[1];\n"
+        "   if (args->type == FDL_VIEW_TYPE_3D && args->storage_z_slice_count) {\n"
+        "      assert(args->storage_z_slice_offset < storage_depth);\n"
+        "      assert(args->storage_z_slice_count <= storage_depth - args->storage_z_slice_offset);\n"
+        "      storage_depth = args->storage_z_slice_count;\n"
+        "      storage_base_addr += (uint64_t)args->storage_z_slice_offset * layer_size;\n"
+        "      storage_ubwc_addr += (uint64_t)args->storage_z_slice_offset * layout->ubwc_layer_size;\n"
+        "   }\n\n"
+        "   memset(view->storage_descriptor, 0, sizeof(view->storage_descriptor));\n\n"
+        "   if (CHIP <= A7XX) {\n"
+        "      view->storage_descriptor[0] =\n"
+        "         A6XX_TEX_MEMOBJ_0_FMT(storage_format) |\n"
+        "         COND(util_format_is_srgb(args->format), A6XX_TEX_MEMOBJ_0_SRGB) |\n"
+        "         fdl6_texswiz<CHIP>(args, has_z24uint_s8uint) |\n"
+        "         A6XX_TEX_MEMOBJ_0_TILE_MODE(tile_mode) |\n"
+        "         A6XX_TEX_MEMOBJ_0_SWAP(color_swap);\n"
+        "      view->storage_descriptor[1] = view->descriptor[1];\n"
+        "      view->storage_descriptor[2] =\n"
+        "         A6XX_TEX_MEMOBJ_2_PITCH(pitch) |\n"
+        "         A6XX_TEX_MEMOBJ_2_TYPE(fdl6_tex_type(args->type, true));\n"
+        "      view->storage_descriptor[3] = view->descriptor[3];\n"
+        "      view->storage_descriptor[4] = storage_base_addr;\n"
+        "      view->storage_descriptor[5] = (storage_base_addr >> 32) | A6XX_TEX_MEMOBJ_5_DEPTH(storage_depth);\n"
+        "      for (unsigned i = 6; i <= 10; i++)\n"
+        "         view->storage_descriptor[i] = view->descriptor[i];\n"
+        "      if (ubwc_enabled) {\n"
+        "         view->storage_descriptor[7] = storage_ubwc_addr;\n"
+        "         view->storage_descriptor[8] = storage_ubwc_addr >> 32;\n"
+        "      }\n"
+        "   } else if (CHIP >= A8XX) {\n"
+        "      memcpy(view->storage_descriptor, view->descriptor, sizeof(view->storage_descriptor));\n\n"
+        "      uint32_t *descriptor = view->storage_descriptor;\n\n"
+        "      descriptor[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(storage_base_addr);\n"
+        "      descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(storage_base_addr >> 32) |\n"
+        "                      A8XX_TEX_MEMOBJ_1_TYPE(fdl6_tex_type(args->type, true)) |\n"
+        "                      A8XX_TEX_MEMOBJ_1_DEPTH(storage_depth);\n"
+        "      descriptor[3] = A8XX_TEX_MEMOBJ_3_FMT(storage_format) |\n"
+        "                      A8XX_TEX_MEMOBJ_3_SWAP(swap) |\n"
+        "                      fdl6_texswiz<CHIP>(args, has_z24uint_s8uint);\n"
+        "      if (ubwc_enabled && !multi_plane && storage_ubwc_addr != base_addr[1]) {\n"
+        "         descriptor[4] = A8XX_TEX_MEMOBJ_4_TILE_MODE(tile_mode) |\n"
+        "                         COND(layout->tile_all, A8XX_TEX_MEMOBJ_4_TILE_ALL) |\n"
+        "                         COND(util_format_is_srgb(args->format), A8XX_TEX_MEMOBJ_4_SRGB) |\n"
+        "                         A8XX_TEX_MEMOBJ_4_FLAG |\n"
+        "                         A8XX_TEX_MEMOBJ_4_FLAG_LO(storage_ubwc_addr);\n"
+        "         descriptor[5] = COND(is_mutable, A8XX_TEX_MEMOBJ_5_MUTABLEEN) |\n"
+        "                         A8XX_TEX_MEMOBJ_5_FLAG_HI(storage_ubwc_addr >> 32) |\n"
+        "                         A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH(ubwc_pitch);\n"
+        "      }\n"
+        "   }\n",
+        "src/freedreno/fdl/fd6_view.cc: offset storage_descriptor for sliced 3D views (A6/A7/A8, 4e18490c)",
+    )
+
+    tu_img_cc = root / "src/freedreno/vulkan/tu_image.cc"
+    replace_once(
+        tu_img_cc,
+        "   case VK_IMAGE_VIEW_TYPE_3D:\n"
+        "      args.type = FDL_VIEW_TYPE_3D;\n"
+        "      break;\n",
+        "   case VK_IMAGE_VIEW_TYPE_3D:\n"
+        "      args.storage_z_slice_offset = iview->vk.storage.z_slice_offset;\n"
+        "      args.storage_z_slice_count = iview->vk.storage.z_slice_count;\n"
+        "      args.type = FDL_VIEW_TYPE_3D;\n"
+        "      break;\n",
+        "src/freedreno/vulkan/tu_image.cc: pass storage z_slice_offset/count for 3D views (4e18490c)",
+    )
+    replace_once(
+        tu_img_cc,
+        "            if (r8g8_r16 || fmt_list_has_swaps) {\n"
+        "               ubwc_enabled = false;\n"
+        "               force_linear_tile = true;\n"
+        "            }\n",
+        "            if (r8g8_r16 || fmt_list_has_swaps) {\n"
+        "               ubwc_enabled = false;\n"
+        "               if (!(pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))\n"
+        "                  force_linear_tile = true;\n"
+        "            }\n",
+        "src/freedreno/vulkan/tu_image.cc: keep TILE6_3 on mutable sparse residency images",
+    )
+    replace_once(
+        tu_img_cc,
+        "#if DETECT_OS_LINUX || DETECT_OS_BSD\n"
+        "   image->vk.drm_format_mod = modifier;\n"
+        "#endif\n",
+        "#if DETECT_OS_LINUX || DETECT_OS_BSD || defined(FD_WDDM)\n"
+        "   image->vk.drm_format_mod = modifier;\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_image.cc: record image->vk.drm_format_mod under FD_WDDM",
+    )
+
+    # =========================================================================
+    # 12. Turnip D3D12 Shader/Pipeline/3D-Image Stability Fixes (2d5d86f8 + pvtmem)
+    # =========================================================================
+    tu_shader_cc = root / "src/freedreno/vulkan/tu_shader.cc"
+    replace_once(
+        tu_shader_cc,
+        "   NIR_PASS(_, nir, nir_lower_global_vars_to_local);\n",
+        "   NIR_PASS(_, nir, nir_lower_global_vars_to_local);\n"
+        "   NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);\n"
+        "   NIR_PASS(_, nir, nir_lower_returns);\n"
+        "   NIR_PASS(_, nir, nir_inline_functions);\n"
+        "   NIR_PASS(_, nir, nir_lower_undef_to_zero, NULL);\n",
+        "src/freedreno/vulkan/tu_shader.cc: lower temp initializers, returns, inlines, undefs (2d5d86f8)",
+    )
+    replace_once(
+        tu_shader_cc,
+        "   if (pvtmem_bo->per_fiber_size < pvtmem_bytes) {\n"
+        "      if (pvtmem_bo->bo)\n"
+        "         tu_bo_finish(dev, pvtmem_bo->bo);\n\n"
+        "      pvtmem_bo->per_fiber_size =\n"
+        "         util_next_power_of_two(align(pvtmem_bytes, 512));\n"
+        "      pvtmem_bo->per_sp_size =\n"
+        "         align(pvtmem_bo->per_fiber_size *\n"
+        "                  dev->physical_device->info->fibers_per_sp,\n"
+        "               1 << 12);\n"
+        "      if (per_wave && FD_QUIRK(dev->physical_device->info, QCTDD10982019_double_pvtmem_size))\n"
+        "         pvtmem_bo->per_sp_size *= 2;\n"
+        "      uint32_t total_size =\n"
+        "         dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;\n\n"
+        "      VkResult result = tu_bo_init_new(dev, NULL, &pvtmem_bo->bo, total_size,\n"
+        "                                       TU_BO_ALLOC_INTERNAL_RESOURCE, \"pvtmem\");\n"
+        "      if (result != VK_SUCCESS) {\n"
+        "         mtx_unlock(&pvtmem_bo->mtx);\n"
+        "         return result;\n"
+        "      }\n"
+        "   }\n",
+        "   if (pvtmem_bo->per_fiber_size < pvtmem_bytes || !pvtmem_bo->bo) {\n"
+        "      uint32_t new_per_fiber_size =\n"
+        "         util_next_power_of_two(align(pvtmem_bytes, 512));\n"
+        "      uint32_t new_per_sp_size =\n"
+        "         align(new_per_fiber_size *\n"
+        "                  dev->physical_device->info->fibers_per_sp,\n"
+        "               1 << 12);\n"
+        "      if (per_wave && FD_QUIRK(dev->physical_device->info, QCTDD10982019_double_pvtmem_size))\n"
+        "         new_per_sp_size *= 2;\n"
+        "      uint32_t total_size =\n"
+        "         dev->physical_device->info->num_sp_cores * new_per_sp_size;\n\n"
+        "      struct tu_bo *new_bo = NULL;\n"
+        "      VkResult result = tu_bo_init_new(dev, NULL, &new_bo, total_size,\n"
+        "                                       TU_BO_ALLOC_INTERNAL_RESOURCE, \"pvtmem\");\n"
+        "      if (result != VK_SUCCESS) {\n"
+        "         mtx_unlock(&pvtmem_bo->mtx);\n"
+        "         return result;\n"
+        "      }\n\n"
+        "      if (pvtmem_bo->bo)\n"
+        "         tu_bo_finish(dev, pvtmem_bo->bo);\n\n"
+        "      pvtmem_bo->bo = new_bo;\n"
+        "      pvtmem_bo->per_fiber_size = new_per_fiber_size;\n"
+        "      pvtmem_bo->per_sp_size = new_per_sp_size;\n"
+        "   }\n",
+        "src/freedreno/vulkan/tu_shader.cc: fix tu_setup_pvtmem OOM NULL-deref",
+    )
+
+    replace_once(
+        root / "src/freedreno/vulkan/tu_pipeline.cc",
+        "      nir_shader *nir = tu_spirv_to_nir(dev, pipeline_mem_ctx, flags,\n"
+        "                                        stage_info, &key, MESA_SHADER_COMPUTE);\n\n"
+        "      nir_initial_disasm = executable_info ?\n",
+        "      nir_shader *nir = tu_spirv_to_nir(dev, pipeline_mem_ctx, flags,\n"
+        "                                        stage_info, &key, MESA_SHADER_COMPUTE);\n"
+        "      if (!nir) {\n"
+        "         result = VK_ERROR_INVALID_SHADER_NV;\n"
+        "         goto fail;\n"
+        "      }\n\n"
+        "      nir_initial_disasm = executable_info ?\n",
+        "src/freedreno/vulkan/tu_pipeline.cc: guard NULL nir in tu_compute_pipeline_create (2d5d86f8)",
+    )
+
+    tu_blit_cc = root / "src/freedreno/vulkan/tu_clear_blit.cc"
+    replace_once(
+        tu_blit_cc,
+        "   unsigned blit_param = rotate[mirror_y][mirror_x];\n"
+        "   if (dst_image->layout[0].nr_samples > 1 ||\n"
+        "       src_image->vk.format == VK_FORMAT_BC1_RGB_UNORM_BLOCK ||\n",
+        "   unsigned blit_param = rotate[mirror_y][mirror_x];\n"
+        "   if (dst_image->vk.image_type == VK_IMAGE_TYPE_3D ||\n"
+        "       src_image->vk.image_type == VK_IMAGE_TYPE_3D ||\n"
+        "       dst_image->layout[0].nr_samples > 1 ||\n"
+        "       src_image->vk.format == VK_FORMAT_BC1_RGB_UNORM_BLOCK ||\n",
+        "src/freedreno/vulkan/tu_clear_blit.cc: force r3d_ops for 3D images in tu6_blit_image (2d5d86f8)",
+    )
+    replace_once(
+        tu_blit_cc,
+        "   /* note: could use \"R8_UNORM\" when no UBWC */\n"
+        "   bool has_unaligned = CHIP >= A7XX; /* If unaligned buffer copies are supported. */\n"
+        "   unsigned blit_param = 0;\n"
+        "   if (src_format == PIPE_FORMAT_Y8_UNORM) {\n"
+        "      ops = &r3d_ops<CHIP>;\n"
+        "      blit_param = R3D_COPY;\n"
+        "      has_unaligned = false;\n"
+        "   }\n",
+        "   /* note: could use \"R8_UNORM\" when no UBWC */\n"
+        "   bool has_unaligned = CHIP >= A7XX; /* If unaligned buffer copies are supported. */\n"
+        "   unsigned blit_param = 0;\n"
+        "   if (src_format == PIPE_FORMAT_Y8_UNORM ||\n"
+        "       dst_image->vk.image_type == VK_IMAGE_TYPE_3D) {\n"
+        "      ops = &r3d_ops<CHIP>;\n"
+        "      blit_param = R3D_COPY;\n"
+        "      has_unaligned = false;\n"
+        "   }\n",
+        "src/freedreno/vulkan/tu_clear_blit.cc: force r3d_ops & disable A7xx unaligned A2D on 3D in tu_copy_buffer_to_image (2d5d86f8)",
+    )
+    replace_once(
+        tu_blit_cc,
+        "   /* note: could use \"R8_UNORM\" when no UBWC */\n"
+        "   unsigned blit_param = 0;\n"
+        "   if (dst_format == PIPE_FORMAT_Y8_UNORM) {\n"
+        "      ops = &r3d_ops<CHIP>;\n"
+        "      blit_param = R3D_COPY;\n"
+        "   }\n",
+        "   /* note: could use \"R8_UNORM\" when no UBWC */\n"
+        "   unsigned blit_param = 0;\n"
+        "   if (dst_format == PIPE_FORMAT_Y8_UNORM ||\n"
+        "       src_image->vk.image_type == VK_IMAGE_TYPE_3D) {\n"
+        "      ops = &r3d_ops<CHIP>;\n"
+        "      blit_param = R3D_COPY;\n"
+        "   }\n",
+        "src/freedreno/vulkan/tu_clear_blit.cc: force r3d_ops for 3D images in tu_copy_image_to_buffer (2d5d86f8)",
+    )
+    replace_once(
+        tu_blit_cc,
+        "   const bool is_msaa = dst_image->layout[0].nr_samples > 1;\n\n"
+        "   if (is_msaa)\n"
+        "      ops = &r3d_ops<CHIP>;\n",
+        "   const bool is_msaa = dst_image->layout[0].nr_samples > 1;\n\n"
+        "   if (src_image->vk.image_type == VK_IMAGE_TYPE_3D ||\n"
+        "       dst_image->vk.image_type == VK_IMAGE_TYPE_3D ||\n"
+        "       is_msaa)\n"
+        "      ops = &r3d_ops<CHIP>;\n",
+        "src/freedreno/vulkan/tu_clear_blit.cc: force r3d_ops for 3D images in tu_copy_image_to_image (2d5d86f8)",
+    )
+    replace_once(
+        tu_blit_cc,
+        "   const struct blit_ops *ops = image->layout[0].nr_samples > 1 ? &r3d_ops<CHIP> : &r2d_ops<CHIP>;\n",
+        "   const struct blit_ops *ops =\n"
+        "      image->vk.image_type == VK_IMAGE_TYPE_3D ||\n"
+        "      image->layout[0].nr_samples > 1 ? &r3d_ops<CHIP> : &r2d_ops<CHIP>;\n",
+        "src/freedreno/vulkan/tu_clear_blit.cc: force r3d_ops for 3D images in clear_image_cp_blit (2d5d86f8)",
+    )
+    replace_once(
+        tu_blit_cc,
+        "      ops->coords(cmd, cs, (VkOffset2D) {}, blt_no_coord, (VkExtent2D) {\n"
+        "                     u_minify(image->layout[0].width0, range->baseMipLevel + j),\n"
+        "                     u_minify(image->layout[0].height0, range->baseMipLevel + j)\n"
+        "                  });\n\n"
+        "      struct fdl6_view dst;\n"
+        "      const VkImageSubresourceLayers subresource = {\n"
+        "         .aspectMask = aspect_mask,\n"
+        "         .mipLevel = range->baseMipLevel + j,\n"
+        "         .baseArrayLayer = range->baseArrayLayer,\n"
+        "         .layerCount = 1,\n"
+        "      };\n"
+        "      tu_image_view_copy_blit<CHIP>(&dst, image, format, &subresource, 0, false);\n\n"
+        "      for (uint32_t i = 0; i < layer_count; i++) {\n"
+        "         ops->dst(cs, &dst, i, format);\n"
+        "         ops->run(cmd, cs);\n"
+        "      }\n",
+        "      uint32_t width =\n"
+        "         u_minify(image->layout[0].width0, range->baseMipLevel + j);\n"
+        "      uint32_t height =\n"
+        "         u_minify(image->layout[0].height0, range->baseMipLevel + j);\n\n"
+        "      if (ops != &r3d_ops<CHIP>) {\n"
+        "         ops->coords(cmd, cs, (VkOffset2D) {}, blt_no_coord,\n"
+        "                     (VkExtent2D) { width, height });\n"
+        "      }\n\n"
+        "      struct fdl6_view dst;\n"
+        "      const VkImageSubresourceLayers subresource = {\n"
+        "         .aspectMask = aspect_mask,\n"
+        "         .mipLevel = range->baseMipLevel + j,\n"
+        "         .baseArrayLayer = range->baseArrayLayer,\n"
+        "         .layerCount = 1,\n"
+        "      };\n"
+        "      tu_image_view_copy_blit<CHIP>(&dst, image, format, &subresource, 0, false);\n\n"
+        "      for (uint32_t i = 0; i < layer_count; i++) {\n"
+        "         if (ops == &r3d_ops<CHIP>) {\n"
+        "            const float coords[] = {\n"
+        "               0, 0, 0, 0,\n"
+        "               (float)width, (float)height, 0, 1,\n"
+        "            };\n"
+        "            r3d_coords_raw(cmd, cs, coords);\n"
+        "         }\n"
+        "         ops->dst(cs, &dst, i, format);\n"
+        "         ops->run(cmd, cs);\n"
+        "      }\n",
+        "src/freedreno/vulkan/tu_clear_blit.cc: emit per-slice r3d_coords_raw for 3D clear_image_cp_blit (2d5d86f8)",
+    )
+    replace_once(
+        tu_blit_cc,
+        "static bool\n"
+        "use_generic_clear_for_image_clear(struct tu_cmd_buffer *cmd,\n"
+        "                                  struct tu_image *image)\n"
+        "{\n"
+        "   const struct fd_dev_info *info = cmd->device->physical_device->info;\n",
+        "static bool\n"
+        "use_generic_clear_for_image_clear(struct tu_cmd_buffer *cmd,\n"
+        "                                  struct tu_image *image)\n"
+        "{\n"
+        "   if (image->vk.image_type == VK_IMAGE_TYPE_3D)\n"
+        "      return false;\n"
+        "   const struct fd_dev_info *info = cmd->device->physical_device->info;\n",
+        "src/freedreno/vulkan/tu_clear_blit.cc: disable generic clear on 3D images (2d5d86f8)",
+    )
+
+    # =========================================================================
+    # 13. Mesa 27.0 Zink OpenGL 4.6 WGL on Turnip 27.0 (adreno740_ogl[_x86].dll)
+    #     - Direct pinned sibling vulkan_freedreno[_x86].dll ICD loader (ZERO vulkan-1.dll dep!)
+    #     - Layer-query shim so raw ICD works with Zink zink_create_instance()
+    #     - Windows DLL build-timestamp BLAKE3 disk shader cache (\Adreno740\shader_cache\opengl)
+    # =========================================================================
+    zink_screen_c = root / "src/gallium/drivers/zink/zink_screen.c"
+    replace_once(
+        zink_screen_c,
+        "#if DETECT_OS_WINDOWS\n"
+        "#include <io.h>\n"
+        "#define VK_LIBNAME \"vulkan-1.dll\"\n"
+        "#else\n",
+        "#if DETECT_OS_WINDOWS\n"
+        "#include <io.h>\n"
+        "#include <windows.h>\n"
+        "#define VK_LIBNAME \"vulkan-1.dll\"\n\n"
+        "static INIT_ONCE g_a740_zink_vk_once = INIT_ONCE_STATIC_INIT;\n"
+        "static PFN_vkGetInstanceProcAddr g_a740_zink_icd_gipa = NULL;\n"
+        "static PFN_vkGetDeviceProcAddr   g_a740_zink_icd_gdpa = NULL;\n\n"
+        "static VKAPI_ATTR VkResult VKAPI_CALL\n"
+        "a740_zink_EnumerateInstanceLayerProperties(uint32_t *pCount, VkLayerProperties *pProps)\n"
+        "{\n"
+        "   (void)pProps;\n"
+        "   if (pCount) *pCount = 0;\n"
+        "   return VK_SUCCESS;\n"
+        "}\n\n"
+        "static VKAPI_ATTR VkResult VKAPI_CALL\n"
+        "a740_zink_EnumerateDeviceLayerProperties(VkPhysicalDevice pdev, uint32_t *pCount, VkLayerProperties *pProps)\n"
+        "{\n"
+        "   (void)pdev; (void)pProps;\n"
+        "   if (pCount) *pCount = 0;\n"
+        "   return VK_SUCCESS;\n"
+        "}\n\n"
+        "static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL\n"
+        "a740_zink_GetInstanceProcAddr(VkInstance instance, const char *pName)\n"
+        "{\n"
+        "   if (!pName || !g_a740_zink_icd_gipa) return NULL;\n"
+        "   if (instance != VK_NULL_HANDLE && !g_a740_zink_icd_gdpa) {\n"
+        "      PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)g_a740_zink_icd_gipa(instance, \"vkGetDeviceProcAddr\");\n"
+        "      if (gdpa) g_a740_zink_icd_gdpa = gdpa;\n"
+        "   }\n"
+        "   if (strcmp(pName, \"vkGetInstanceProcAddr\") == 0)\n"
+        "      return (PFN_vkVoidFunction)a740_zink_GetInstanceProcAddr;\n"
+        "   if (strcmp(pName, \"vkEnumerateInstanceLayerProperties\") == 0)\n"
+        "      return (PFN_vkVoidFunction)a740_zink_EnumerateInstanceLayerProperties;\n"
+        "   if (strcmp(pName, \"vkEnumerateDeviceLayerProperties\") == 0)\n"
+        "      return (PFN_vkVoidFunction)a740_zink_EnumerateDeviceLayerProperties;\n"
+        "   return g_a740_zink_icd_gipa(instance, pName);\n"
+        "}\n\n"
+        "static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL\n"
+        "a740_zink_GetDeviceProcAddr(VkDevice device, const char *pName)\n"
+        "{\n"
+        "   if (g_a740_zink_icd_gdpa)\n"
+        "      return g_a740_zink_icd_gdpa(device, pName);\n"
+        "   return g_a740_zink_icd_gipa ? g_a740_zink_icd_gipa(VK_NULL_HANDLE, pName) : NULL;\n"
+        "}\n\n"
+        "static BOOL CALLBACK\n"
+        "a740_zink_init_turnip_once(PINIT_ONCE once, PVOID param, PVOID *ctx)\n"
+        "{\n"
+        "   (void)once; (void)param; (void)ctx;\n"
+        "#if defined(_M_IX86) || defined(__i386__)\n"
+        "   const char *icd_name = \"vulkan_freedreno_x86.dll\";\n"
+        "#else\n"
+        "   const char *icd_name = \"vulkan_freedreno.dll\";\n"
+        "#endif\n"
+        "   HMODULE mod = NULL;\n"
+        "   HMODULE self_mod = NULL;\n"
+        "   char dir[MAX_PATH] = {0};\n"
+        "   if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,\n"
+        "                          (LPCSTR)a740_zink_init_turnip_once, &self_mod) && self_mod) {\n"
+        "      DWORD n = GetModuleFileNameA(self_mod, dir, (DWORD)sizeof(dir));\n"
+        "      if (n > 0 && n < sizeof(dir)) {\n"
+        "         char *sl = strrchr(dir, '\\\\');\n"
+        "         if (sl) {\n"
+        "            char full[MAX_PATH];\n"
+        "            *(sl + 1) = '\\0';\n"
+        "            if (snprintf(full, sizeof(full), \"%s%s\", dir, icd_name) < (int)sizeof(full))\n"
+        "               mod = LoadLibraryExA(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);\n"
+        "         }\n"
+        "      }\n"
+        "   }\n"
+        "   if (!mod) mod = LoadLibraryExA(icd_name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);\n"
+        "   if (!mod) mod = LoadLibraryA(icd_name);\n"
+        "   if (!mod) return TRUE;\n"
+        "   PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(mod, \"vk_icdGetInstanceProcAddr\");\n"
+        "   if (!gipa) { FreeLibrary(mod); return TRUE; }\n"
+        "   HMODULE pinned = NULL;\n"
+        "   (void)GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCSTR)gipa, &pinned);\n"
+        "   g_a740_zink_icd_gipa = gipa;\n"
+        "   g_a740_zink_icd_gdpa = (PFN_vkGetDeviceProcAddr)gipa(VK_NULL_HANDLE, \"vkGetDeviceProcAddr\");\n"
+        "   return TRUE;\n"
+        "}\n"
+        "#else\n",
+        "src/gallium/drivers/zink/zink_screen.c: add pinned direct sibling Turnip Vulkan ICD loader + layer shim",
+    )
+    replace_once(
+        zink_screen_c,
+        "#if HAVE_BUILD_ID\n"
+        "   /* Hash in the zink driver build. */\n"
+        "   const struct build_id_note *note =\n"
+        "       build_id_find_nhdr_for_addr(disk_cache_init);\n"
+        "   unsigned build_id_len = build_id_length(note);\n"
+        "   assert(note && build_id_len <= BUILD_ID_EXPECTED_HASH_LENGTH);\n"
+        "   _mesa_blake3_update(&ctx, build_id_data(note), build_id_len);\n"
+        "#endif\n",
+        "#if HAVE_BUILD_ID\n"
+        "   /* Hash in the zink driver build. */\n"
+        "   const struct build_id_note *note =\n"
+        "       build_id_find_nhdr_for_addr(disk_cache_init);\n"
+        "   unsigned build_id_len = build_id_length(note);\n"
+        "   assert(note && build_id_len <= BUILD_ID_EXPECTED_HASH_LENGTH);\n"
+        "   _mesa_blake3_update(&ctx, build_id_data(note), build_id_len);\n"
+        "#elif DETECT_OS_WINDOWS\n"
+        "   disk_cache_get_function_identifier((void *)disk_cache_init, &ctx);\n"
+        "#endif\n",
+        "src/gallium/drivers/zink/zink_screen.c: hash Windows DLL build timestamp into Zink BLAKE3 disk cache key",
+    )
+    replace_once(
+        zink_screen_c,
+        "   screen->loader_lib = util_dl_open(VK_LIBNAME);\n"
+        "   if (!screen->loader_lib) {\n"
+        "      if (!screen->driver_name_is_inferred)\n"
+        "         mesa_loge(\"ZINK: failed to load \"VK_LIBNAME);\n"
+        "      goto fail;\n"
+        "   }\n\n"
+        "   screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, \"vkGetInstanceProcAddr\");\n"
+        "   screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, \"vkGetDeviceProcAddr\");\n",
+        "#if DETECT_OS_WINDOWS\n"
+        "   InitOnceExecuteOnce(&g_a740_zink_vk_once, a740_zink_init_turnip_once, NULL, NULL);\n"
+        "   if (g_a740_zink_icd_gipa) {\n"
+        "      screen->loader_lib = NULL; /* pinned for process lifetime */\n"
+        "      screen->vk_GetInstanceProcAddr = a740_zink_GetInstanceProcAddr;\n"
+        "      screen->vk_GetDeviceProcAddr   = a740_zink_GetDeviceProcAddr;\n"
+        "   } else\n"
+        "#endif\n"
+        "   {\n"
+        "      screen->loader_lib = util_dl_open(VK_LIBNAME);\n"
+        "      if (!screen->loader_lib) {\n"
+        "         if (!screen->driver_name_is_inferred)\n"
+        "            mesa_loge(\"ZINK: failed to load \"VK_LIBNAME);\n"
+        "         goto fail;\n"
+        "      }\n"
+        "      screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, \"vkGetInstanceProcAddr\");\n"
+        "      screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, \"vkGetDeviceProcAddr\");\n"
+        "   }\n",
+        "src/gallium/drivers/zink/zink_screen.c: use direct pinned sibling Turnip ICD on Windows",
+    )
+
+    # 13b. Keep Mesa 27.0 Zink ARM64X stack frames strictly under 16 KiB Windows limit
+    #      - zink_create_vertex_state: heap-allocate 111 KiB struct zink_context
+    #      - zink_descriptor_program_init: heap-allocate 86 KiB bindings/entries arrays
+    replace_once(
+        root / "src/gallium/drivers/zink/zink_state.c",
+        "   struct zink_context ctx;\n"
+        "   ctx.base.screen = pscreen;\n"
+        "   struct zink_vertex_elements_state *elems = zink_create_vertex_elements_state(&ctx.base, num_elements, elements);\n"
+        "   zstate->velems = *elems;\n"
+        "   zink_delete_vertex_elements_state(&ctx.base, elems);\n",
+        "   struct zink_context *ctx = CALLOC_STRUCT(zink_context);\n"
+        "   if (!ctx) {\n"
+        "      FREE(zstate);\n"
+        "      return NULL;\n"
+        "   }\n"
+        "   ctx->base.screen = pscreen;\n"
+        "   struct zink_vertex_elements_state *elems = zink_create_vertex_elements_state(&ctx->base, num_elements, elements);\n"
+        "   zstate->velems = *elems;\n"
+        "   zink_delete_vertex_elements_state(&ctx->base, elems);\n"
+        "   FREE(ctx);\n",
+        "src/gallium/drivers/zink/zink_state.c: heap-allocate 111 KiB zink_context in zink_create_vertex_state",
+    )
+    replace_once(
+        root / "src/gallium/drivers/zink/zink_descriptors.c",
+        "bool\n"
+        "zink_descriptor_program_init(struct zink_context *ctx, struct zink_program *pg)\n"
+        "{\n"
+        "   struct zink_screen *screen = zink_screen(ctx->base.screen);\n"
+        "   VkDescriptorSetLayoutBinding bindings[ZINK_DESCRIPTOR_BASE_TYPES][MESA_SHADER_STAGES * 64];\n"
+        "   VkDescriptorUpdateTemplateEntry entries[ZINK_DESCRIPTOR_BASE_TYPES][MESA_SHADER_STAGES * 64];\n",
+        "static __attribute__((noinline)) bool\n"
+        "zink_descriptor_program_init_inner(struct zink_context *ctx, struct zink_program *pg,\n"
+        "                                   VkDescriptorSetLayoutBinding (*bindings)[MESA_SHADER_STAGES * 64],\n"
+        "                                   VkDescriptorUpdateTemplateEntry (*entries)[MESA_SHADER_STAGES * 64]);\n\n"
+        "bool\n"
+        "zink_descriptor_program_init(struct zink_context *ctx, struct zink_program *pg)\n"
+        "{\n"
+        "   VkDescriptorSetLayoutBinding (*bindings)[MESA_SHADER_STAGES * 64] =\n"
+        "      malloc(sizeof(*bindings) * ZINK_DESCRIPTOR_BASE_TYPES);\n"
+        "   VkDescriptorUpdateTemplateEntry (*entries)[MESA_SHADER_STAGES * 64] =\n"
+        "      malloc(sizeof(*entries) * ZINK_DESCRIPTOR_BASE_TYPES);\n"
+        "   if (!bindings || !entries) {\n"
+        "      free(bindings);\n"
+        "      free(entries);\n"
+        "      return false;\n"
+        "   }\n"
+        "   bool ok = zink_descriptor_program_init_inner(ctx, pg, bindings, entries);\n"
+        "   free(bindings);\n"
+        "   free(entries);\n"
+        "   return ok;\n"
+        "}\n\n"
+        "static __attribute__((noinline)) bool\n"
+        "zink_descriptor_program_init_inner(struct zink_context *ctx, struct zink_program *pg,\n"
+        "                                   VkDescriptorSetLayoutBinding (*bindings)[MESA_SHADER_STAGES * 64],\n"
+        "                                   VkDescriptorUpdateTemplateEntry (*entries)[MESA_SHADER_STAGES * 64])\n"
+        "{\n"
+        "   struct zink_screen *screen = zink_screen(ctx->base.screen);\n",
+        "src/gallium/drivers/zink/zink_descriptors.c: heap-allocate 86 KiB descriptor arrays in zink_descriptor_program_init",
+    )
+
+    # 6f. ARM64EC (llvm-mingw -marm64x) Vulkan entrypoint tables:
+    # Under LLVM ARM64EC, function definitions emit strong `#sym` + weak anti-dependency `sym`,
+    # whereas `__attribute__((weak))` declarations emit a COFF weak external with default 0 that
+    # overrides the weak anti-dependency — zeroing EVERY entry in tu_*/vk_common_*/wsi_* tables!
+    # Fix: on ARM64EC (just like MSVC), drop `__attribute__((weak))` and use `/alternatename` to
+    # `vk_entrypoint_stub` (with `vk_function_is_stub` treating stub entries as NULL).
+    replace_once(
+        root / "src/vulkan/util/vk_dispatch_table_gen.py",
+        "#ifdef _MSC_VER\n"
+        "VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void);\n"
+        "#endif\n",
+        "#if defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void);\n"
+        "#endif\n",
+        "src/vulkan/util/vk_dispatch_table_gen.py: declare vk_entrypoint_stub on ARM64EC",
+    )
+    replace_once(
+        root / "src/vulkan/util/vk_dispatch_table_gen.py",
+        "#ifdef _MSC_VER\n"
+        "VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)\n"
+        "{\n"
+        "   UNREACHABLE(\"Entrypoint not implemented\");\n"
+        "}\n\n"
+        "static const void *get_function_target(const void *func)\n"
+        "{\n"
+        "   const uint8_t *address = func;\n"
+        "#ifdef _M_X64\n",
+        "#if defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)\n"
+        "{\n"
+        "   UNREACHABLE(\"Entrypoint not implemented\");\n"
+        "}\n\n"
+        "static const void *get_function_target(const void *func)\n"
+        "{\n"
+        "   const uint8_t *address = func;\n"
+        "#if defined(_M_X64) && !defined(_M_ARM64EC) && !defined(__arm64ec__)\n",
+        "src/vulkan/util/vk_dispatch_table_gen.py: define vk_entrypoint_stub & guard _M_X64 on ARM64EC",
+    )
+    replace_once(
+        root / "src/vulkan/util/vk_dispatch_table_gen.py",
+        "#ifdef _MSC_VER\n"
+        "            if (entry[i] == NULL || vk_function_is_stub(entry[i]))\n"
+        "#else\n"
+        "            if (entry[i] == NULL)\n"
+        "#endif\n",
+        "#if defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "            if (entry[i] == NULL || vk_function_is_stub(entry[i]))\n"
+        "#else\n"
+        "            if (entry[i] == NULL)\n"
+        "#endif\n",
+        "src/vulkan/util/vk_dispatch_table_gen.py: skip vk_entrypoint_stub in overwrite path on ARM64EC",
+    )
+    replace_once(
+        root / "src/vulkan/util/vk_dispatch_table_gen.py",
+        "#ifdef _MSC_VER\n"
+        "            if (entry[i] != NULL &&\n"
+        "                (disp[disp_index] == NULL || vk_function_is_stub(disp[disp_index])))\n"
+        "#else\n"
+        "            if (disp[disp_index] == NULL)\n"
+        "#endif\n",
+        "#if defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "            if (entry[i] != NULL && !vk_function_is_stub(entry[i]) &&\n"
+        "                (disp[disp_index] == NULL || vk_function_is_stub(disp[disp_index])))\n"
+        "#else\n"
+        "            if (disp[disp_index] == NULL)\n"
+        "#endif\n",
+        "src/vulkan/util/vk_dispatch_table_gen.py: skip vk_entrypoint_stub in fallback path on ARM64EC",
+    )
+    replace_once(
+        root / "src/vulkan/util/vk_entrypoints_gen.py",
+        "#if !defined(_MSC_VER) && defined(VK_ENTRY_USE_WEAK)\n"
+        "#define VK_ENTRY_WEAK __attribute__ ((weak))\n",
+        "#if !defined(_MSC_VER) && !defined(_M_ARM64EC) && !defined(__arm64ec__) && defined(VK_ENTRY_USE_WEAK)\n"
+        "#define VK_ENTRY_WEAK __attribute__ ((weak))\n",
+        "src/vulkan/util/vk_entrypoints_gen.py: disable __attribute__((weak)) on ARM64EC",
+    )
+    replace_once(
+        root / "src/vulkan/util/vk_entrypoints_gen.py",
+        "#if defined(_M_ARM64EC)\n"
+        "    #pragma comment(linker, \"/alternatename:#${p}_${e.name}=#vk_entrypoint_stub\")\n"
+        "#endif\n"
+        "#endif\n"
+        "#else\n"
+        "    % if entrypoints == device_entrypoints:\n"
+        "      % for v in tmpl_variants:\n"
+        "    extern template\n"
+        "    VKAPI_ATTR __attribute__ ((weak)) ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});\n"
+        "      % endfor\n"
+        "    % endif\n"
+        "#endif\n",
+        "#if defined(_M_ARM64EC)\n"
+        "    #pragma comment(linker, \"/alternatename:#${p}_${e.name}=#vk_entrypoint_stub\")\n"
+        "#endif\n"
+        "#endif\n"
+        "#elif defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "    % if not tmpl_prefix:\n"
+        "    __asm__(\".section .drectve,\\\\\\\"yn\\\\\\\"\\\\n.ascii \\\\\\\" /alternatename:${p}_${e.name}=vk_entrypoint_stub /alternatename:#${p}_${e.name}=#vk_entrypoint_stub \\\\\\\"\\\\n\");\n"
+        "    % elif entrypoints == device_entrypoints:\n"
+        "      % for v in tmpl_variants:\n"
+        "    extern template\n"
+        "    VKAPI_ATTR ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});\n"
+        "      % endfor\n"
+        "    % endif\n"
+        "#else\n"
+        "    % if entrypoints == device_entrypoints:\n"
+        "      % for v in tmpl_variants:\n"
+        "    extern template\n"
+        "    VKAPI_ATTR __attribute__ ((weak)) ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});\n"
+        "      % endfor\n"
+        "    % endif\n"
+        "#endif\n",
+        "src/vulkan/util/vk_entrypoints_gen.py: emit /alternatename .drectve for C and strong extern templates for C++ on ARM64EC",
+    )
+    replace_once(
+        root / "src/vulkan/util/vk_entrypoints_gen.py",
+        "    .${e.name} = ${p}_${e.name},\n"
+        "    % if e.guard is not None:\n"
+        "#elif defined(_MSC_VER)\n"
+        "    .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,\n"
+        "#endif // ${e.guard}\n",
+        "    .${e.name} = ${p}_${e.name},\n"
+        "    % if e.guard is not None:\n"
+        "#elif defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "    .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,\n"
+        "#endif // ${e.guard}\n",
+        "src/vulkan/util/vk_entrypoints_gen.py: use vk_entrypoint_stub for guarded C entrypoints on ARM64EC",
+    )
+    replace_once(
+        root / "src/vulkan/util/vk_entrypoints_gen.py",
+        "    .${e.name} = ${tmpl_prefix}_${e.name}${v},\n"
+        "    % if e.guard is not None:\n"
+        "#elif defined(_MSC_VER)\n"
+        "    .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,\n"
+        "#endif // ${e.guard}\n",
+        "    .${e.name} = ${tmpl_prefix}_${e.name}${v},\n"
+        "    % if e.guard is not None:\n"
+        "#elif defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "    .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,\n"
+        "#endif // ${e.guard}\n",
+        "src/vulkan/util/vk_entrypoints_gen.py: use vk_entrypoint_stub for guarded templated entrypoints on ARM64EC",
+    )
+    replace_once(
+        root / "src/vulkan/runtime/vk_instance.c",
+        "#define LOOKUP_VK_ENTRYPOINT(entrypoint) \\\n"
+        "   if (strcmp(name, \"vk\" #entrypoint) == 0) \\\n"
+        "      return (PFN_vkVoidFunction)entrypoints->entrypoint\n",
+        "#if defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)\n"
+        "#define LOOKUP_VK_ENTRYPOINT(entrypoint) \\\n"
+        "   if (strcmp(name, \"vk\" #entrypoint) == 0) { \\\n"
+        "      PFN_vkVoidFunction _fn = (PFN_vkVoidFunction)entrypoints->entrypoint; \\\n"
+        "      return (_fn == (PFN_vkVoidFunction)vk_entrypoint_stub) ? NULL : _fn; \\\n"
+        "   }\n"
+        "#else\n"
+        "#define LOOKUP_VK_ENTRYPOINT(entrypoint) \\\n"
+        "   if (strcmp(name, \"vk\" #entrypoint) == 0) \\\n"
+        "      return (PFN_vkVoidFunction)entrypoints->entrypoint\n"
+        "#endif\n",
+        "src/vulkan/runtime/vk_instance.c: return NULL for vk_entrypoint_stub in vk_instance_get_proc_addr on ARM64EC",
+    )
+
+    print(
+        "\nALL Mesa 27.0.0-devel (3b45ed48) Adreno 740 Turnip Vulkan 1.4 + Zink OpenGL 4.6 "
+        "(WDDM MSM + Zero-Copy DXGI/GDI WSI + Hybrid PRR Sparse + Win32 ExtMem + "
+        "Sliced 3D Views + D3D12 Fixes + ARM64X + Isolated Win32 Shader Caches) patches applied cleanly!"
+    )
+
+
+if __name__ == "__main__":
+    main()
