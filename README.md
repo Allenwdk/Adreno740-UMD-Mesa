@@ -1,5 +1,8 @@
 # Adreno740-UMD-Mesa
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Mesa 27.0 Turnip Vulkan 1.4 ICD (`vulkan_freedreno.dll`), Zink/Gallium OpenGL 4.6 WGL ICD (`adreno740_ogl.dll`), and `freedreno/drm/wddm` kernel transport overlay for Qualcomm Adreno 740 (SM8550) on Windows 11 ARM64 (both ARM64X hybrid and x86 WOW64).
 
 ## Contents
