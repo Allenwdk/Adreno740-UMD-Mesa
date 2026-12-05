@@ -926,6 +926,18 @@ munmap(void *addr, size_t length)
       if (esc(open_fds[k], TOPAZGPU_NR_MUNMAP, &m, sizeof(m)) == 0)
          return 0;
    }
+   /* If the KMD adapter stopped/restarted and replaced a live-process BO mapping
+    * with a demand-zero MEM_PRIVATE dummy VA (preventing 0xC0000005 during teardown),
+    * TOPAZGPU_NR_MUNMAP fails with -EIO; release the dummy VA cleanly here. */
+   if (addr != NULL) {
+      MEMORY_BASIC_INFORMATION mbi;
+      if (VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+          mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+          mbi.AllocationBase == addr) {
+         if (VirtualFree(addr, 0, MEM_RELEASE))
+            return 0;
+      }
+   }
    return -1;
 }
 

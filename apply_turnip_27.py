@@ -3264,6 +3264,49 @@ def main() -> None:
         "src/vulkan/runtime/vk_instance.c: return NULL for vk_entrypoint_stub in vk_instance_get_proc_addr on ARM64EC",
     )
 
+    # =========================================================================
+    # 13. src/vulkan/runtime/vk_drm_syncobj.c:
+    #     Report VK_ERROR_DEVICE_LOST instead of VK_ERROR_UNKNOWN when WDDM KMD
+    #     escape fails with EIO/ENODEV/EBADF during adapter stop/restart (TDR or
+    #     Disable-PnpDevice), matching Vulkan device-loss semantics so DXVK and
+    #     native Vulkan apps recover cleanly without hitting non-DEVICE_LOST hangs.
+    # =========================================================================
+    vk_syncobj_c = root / "src/vulkan/runtime/vk_drm_syncobj.c"
+    replace_once(
+        vk_syncobj_c,
+        "   int err = device->sync->query(device->sync, &sobj->syncobj, value, 1, 0);\n"
+        "   if (err) {\n"
+        "      return vk_errorf(device, VK_ERROR_UNKNOWN,\n"
+        "                       \"DRM_IOCTL_SYNCOBJ_QUERY failed: %m\");\n"
+        "   }\n",
+        "   int err = device->sync->query(device->sync, &sobj->syncobj, value, 1, 0);\n"
+        "   if (err) {\n"
+        "      VkResult vr = (errno == EIO || errno == ENODEV || errno == EBADF)\n"
+        "         ? VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN;\n"
+        "      return vk_errorf(device, vr,\n"
+        "                       \"DRM_IOCTL_SYNCOBJ_QUERY failed: %m\");\n"
+        "   }\n",
+        "src/vulkan/runtime/vk_drm_syncobj.c: map EIO/ENODEV/EBADF to VK_ERROR_DEVICE_LOST on SYNCOBJ_QUERY",
+    )
+    replace_once(
+        vk_syncobj_c,
+        "   if (err && errno == ETIME) {\n"
+        "      return VK_TIMEOUT;\n"
+        "   } else if (err) {\n"
+        "      return vk_errorf(device, VK_ERROR_UNKNOWN,\n"
+        "                       \"DRM_IOCTL_SYNCOBJ_WAIT failed: %m\");\n"
+        "   }\n",
+        "   if (err && errno == ETIME) {\n"
+        "      return VK_TIMEOUT;\n"
+        "   } else if (err) {\n"
+        "      VkResult vr = (errno == EIO || errno == ENODEV || errno == EBADF)\n"
+        "         ? VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN;\n"
+        "      return vk_errorf(device, vr,\n"
+        "                       \"DRM_IOCTL_SYNCOBJ_WAIT failed: %m\");\n"
+        "   }\n",
+        "src/vulkan/runtime/vk_drm_syncobj.c: map EIO/ENODEV/EBADF to VK_ERROR_DEVICE_LOST on SYNCOBJ_WAIT",
+    )
+
     print(
         "\nALL Mesa 27.0.0-devel (3b45ed48) Adreno 740 Turnip Vulkan 1.4 + Zink OpenGL 4.6 "
         "(WDDM MSM + Zero-Copy DXGI/GDI WSI + Hybrid PRR Sparse + Win32 ExtMem + "
