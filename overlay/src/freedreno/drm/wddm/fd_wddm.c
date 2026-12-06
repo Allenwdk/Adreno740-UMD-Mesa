@@ -550,20 +550,25 @@ esc(int fd, unsigned nr, void *data, unsigned size)
    if (!fn)
       return -EBADF;
 
-   struct topazgpu_escape *e = (struct topazgpu_escape *)calloc(1, sizeof(*e));
-   if (!e)
-      return -ENOMEM;
-   e->magic = TOPAZGPU_ESC_MAGIC;
-   e->nr = nr;
-   e->size = size;
+   /* Stack-allocated 8-byte aligned escape packet (1040 B) eliminates UCRT heap lock
+    * + calloc/free churn across concurrent DXVK/Turnip worker threads on every DRM ioctl.
+    * Only initialize the 16-byte header + active payload instead of zeroing 1040 B per ioctl. */
+   union {
+      struct topazgpu_escape e;
+      uint64_t align8;
+   } pkt;
+   pkt.e.magic = TOPAZGPU_ESC_MAGIC;
+   pkt.e.nr = nr;
+   pkt.e.size = size;
+   pkt.e.ret = 0;
    if (size && data)
-      memcpy(e->data, data, size);
+      memcpy(pkt.e.data, data, size);
 
-   int ret = fn(ctx, e, sizeof(*e));
+   int ret = fn(ctx, &pkt.e, sizeof(pkt.e));
    if (ret == 0) {
-      ret = e->ret;
+      ret = pkt.e.ret;
       if (size && data)
-         memcpy(data, e->data, size);
+         memcpy(data, pkt.e.data, size);
       if (ret == 0) {
          if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW && size >= sizeof(struct drm_msm_gem_new)) {
             const struct drm_msm_gem_new *gn = (const struct drm_msm_gem_new *)data;
@@ -606,7 +611,6 @@ esc(int fd, unsigned nr, void *data, unsigned size)
    } else {
       ret = -EIO;
    }
-   free(e);
    return ret;
 }
 
