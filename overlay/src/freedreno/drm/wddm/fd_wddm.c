@@ -3,7 +3,7 @@
  * (topazgpu_escape.h) to the WDDM KMD, which implements the Linux msm driver's ioctls + DRM
  * syncobjs with the exact same structs.
  *
- * "fds" are small integers (0x7000..0x703F) handed out by:
+ * "fds" are small integers (0x7000..0x70FF) handed out by:
  *   - fd_wddm_open(): bound to D3D10/11 UMD's gdikmt escape callback
  *   - fd_wddm_open_kmt(): standalone GDI32 D3DKMT channel (Vulkan Turnip ICD & OpenGL WGL ICD)
  */
@@ -38,7 +38,7 @@
 #include "sys/sysinfo.h"
 
 #define FD_WDDM_BASE           0x7000
-#define FD_WDDM_MAX            64
+#define FD_WDDM_MAX            256
 #define FD_WDDM_HANDLE_MAX     65536u
 #define FD_WDDM_MADVISE_MIN_KB 64u
 
@@ -49,15 +49,15 @@ struct fd_wddm_slot {
    fd_wddm_cleanup_fn cleanup;
    void *ctx;
    int refs;
-   /* Per-fd BO madvise metadata so concurrent devices in one process (e.g. DWM, Edge, Steam)
-    * NEVER collide on handle indices! */
+   /* Per-fd BO madvise metadata + per-slot lock so concurrent devices in one process
+    * (e.g. DWM, Edge, Steam) NEVER collide on handle indices or contend on a global lock! */
+   SRWLOCK   bo_meta_lock;
    uint32_t *bo_size_kb;
    uint8_t  *bo_madv_sent;
 };
 
 static struct fd_wddm_slot fds[FD_WDDM_MAX];
 static SRWLOCK fds_lock = SRWLOCK_INIT;
-static SRWLOCK bo_meta_lock = SRWLOCK_INIT;
 
 static int
 fd_wddm_open_internal(fd_wddm_escape_fn escape, void *ctx, fd_wddm_cleanup_fn cleanup)
@@ -154,28 +154,26 @@ fd_wddm_kmt_cleanup(void *ctx)
 static bool
 fd_wddm_probe_adapter(PFND3DKMT_ESCAPE pfnEscape, D3DKMT_HANDLE hAdapter, D3DKMT_HANDLE hDevice)
 {
-   struct topazgpu_escape *e = (struct topazgpu_escape *)calloc(1, sizeof(*e));
-   if (!e)
-      return false;
-   e->magic = TOPAZGPU_ESC_MAGIC;
-   e->nr = TOPAZGPU_NR_VERSION;
-   e->size = sizeof(struct topazgpu_version);
+   struct topazgpu_escape e;
+   memset(&e, 0, sizeof(e));
+   e.magic = TOPAZGPU_ESC_MAGIC;
+   e.nr = TOPAZGPU_NR_VERSION;
+   e.size = sizeof(struct topazgpu_version);
 
    D3DKMT_ESCAPE esc;
    memset(&esc, 0, sizeof(esc));
    esc.hAdapter = hAdapter;
    esc.hDevice = hDevice;
    esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
-   esc.pPrivateDriverData = e;
-   esc.PrivateDriverDataSize = sizeof(*e);
+   esc.pPrivateDriverData = &e;
+   esc.PrivateDriverDataSize = sizeof(e);
 
    bool ok = false;
-   if (NT_SUCCESS(pfnEscape(&esc)) && e->ret == 0) {
-      const struct topazgpu_version *v = (const struct topazgpu_version *)e->data;
+   if (NT_SUCCESS(pfnEscape(&esc)) && e.ret == 0) {
+      const struct topazgpu_version *v = (const struct topazgpu_version *)e.data;
       if (strncmp(v->name, "msm", 3) == 0)
          ok = true;
    }
-   free(e);
    return ok;
 }
 
@@ -404,20 +402,22 @@ void
 fd_wddm_detach(void *ctx)
 {
    AcquireSRWLockExclusive(&fds_lock);
-   AcquireSRWLockExclusive(&bo_meta_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
       if (fds[i].refs > 0 && fds[i].ctx == ctx) {
          fds[i].refs = 0;
          fds[i].escape = NULL;
          fds[i].cleanup = NULL;
          fds[i].ctx = NULL;
-         free(fds[i].bo_size_kb);
-         free(fds[i].bo_madv_sent);
+         AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
+         uint32_t *sz = fds[i].bo_size_kb;
+         uint8_t *mv = fds[i].bo_madv_sent;
          fds[i].bo_size_kb = NULL;
          fds[i].bo_madv_sent = NULL;
+         ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
+         free(sz);
+         free(mv);
       }
    }
-   ReleaseSRWLockExclusive(&bo_meta_lock);
    ReleaseSRWLockExclusive(&fds_lock);
 }
 
@@ -444,12 +444,12 @@ fd_wddm_close(int fd)
       fds[i].escape = NULL;
       fds[i].cleanup = NULL;
       fds[i].ctx = NULL;
-      AcquireSRWLockExclusive(&bo_meta_lock);
+      AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
       sz = fds[i].bo_size_kb;
       mv = fds[i].bo_madv_sent;
       fds[i].bo_size_kb = NULL;
       fds[i].bo_madv_sent = NULL;
-      ReleaseSRWLockExclusive(&bo_meta_lock);
+      ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
    }
    ReleaseSRWLockExclusive(&fds_lock);
 
@@ -512,7 +512,7 @@ esc(int fd, unsigned nr, void *data, unsigned size)
       struct drm_msm_gem_madvise *ma = (struct drm_msm_gem_madvise *)data;
       if (ma->handle < FD_WDDM_HANDLE_MAX) {
          bool bypass = false;
-         AcquireSRWLockExclusive(&bo_meta_lock);
+         AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
          uint32_t *sz = fds[i].bo_size_kb;
          uint8_t  *mv = fds[i].bo_madv_sent;
          if (sz && mv) {
@@ -527,7 +527,7 @@ esc(int fd, unsigned nr, void *data, unsigned size)
                   bypass = true;
             }
          }
-         ReleaseSRWLockExclusive(&bo_meta_lock);
+         ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
          if (bypass) {
             ma->retained = 1;
             return 0;
@@ -573,38 +573,38 @@ esc(int fd, unsigned nr, void *data, unsigned size)
          if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW && size >= sizeof(struct drm_msm_gem_new)) {
             const struct drm_msm_gem_new *gn = (const struct drm_msm_gem_new *)data;
             if (gn->handle < FD_WDDM_HANDLE_MAX) {
-               AcquireSRWLockExclusive(&bo_meta_lock);
+               AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
                if (fds[i].bo_size_kb && fds[i].bo_madv_sent) {
                   fds[i].bo_size_kb[gn->handle] = (uint32_t)((gn->size + 1023ULL) / 1024ULL);
                   fds[i].bo_madv_sent[gn->handle] = 0u;
                }
-               ReleaseSRWLockExclusive(&bo_meta_lock);
+               ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
             }
          } else if (nr == TOPAZGPU_NR_GEM_OPEN && size >= sizeof(struct drm_gem_open)) {
             const struct drm_gem_open *go = (const struct drm_gem_open *)data;
             if (go->handle < FD_WDDM_HANDLE_MAX) {
-               AcquireSRWLockExclusive(&bo_meta_lock);
+               AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
                if (fds[i].bo_size_kb)
                   fds[i].bo_size_kb[go->handle] = (uint32_t)((go->size + 1023ULL) / 1024ULL);
-               ReleaseSRWLockExclusive(&bo_meta_lock);
+               ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
             }
          } else if (nr == TOPAZGPU_NR_GEM_CLOSE && size >= sizeof(struct drm_gem_close)) {
             const struct drm_gem_close *gc = (const struct drm_gem_close *)data;
             if (gc->handle < FD_WDDM_HANDLE_MAX) {
-               AcquireSRWLockExclusive(&bo_meta_lock);
+               AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
                if (fds[i].bo_size_kb && fds[i].bo_madv_sent) {
                   fds[i].bo_size_kb[gc->handle] = 0u;
                   fds[i].bo_madv_sent[gc->handle] = 0u;
                }
-               ReleaseSRWLockExclusive(&bo_meta_lock);
+               ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
             }
          } else if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_MADVISE && size >= sizeof(struct drm_msm_gem_madvise)) {
             const struct drm_msm_gem_madvise *ma = (const struct drm_msm_gem_madvise *)data;
             if (ma->handle < FD_WDDM_HANDLE_MAX && ma->madv == MSM_MADV_WILLNEED && ma->retained) {
-               AcquireSRWLockExclusive(&bo_meta_lock);
+               AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
                if (fds[i].bo_madv_sent)
                   fds[i].bo_madv_sent[ma->handle] = 0u;
-               ReleaseSRWLockExclusive(&bo_meta_lock);
+               ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
             }
          }
       }
