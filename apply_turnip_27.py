@@ -3326,6 +3326,79 @@ def main() -> None:
         "src/vulkan/runtime/vk_drm_syncobj.c: map EIO/ENODEV/EBADF to VK_ERROR_DEVICE_LOST on SYNCOBJ_WAIT",
     )
 
+    # =========================================================================
+    # 14. Native Vulkan P010 (VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)
+    #     for 10-bit HDR HEVC Main10 / VP9 Profile 2 hardware video decode &
+    #     DXVK D3D11 VideoProcessor (DXGI_FORMAT_P010).
+    #     Adreno 6xx/7xx already exposes linear FMT6_P010 for Gallium P010
+    #     (PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM); wire the Vulkan alias
+    #     PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM with R16_UNORM / R16G16_UNORM
+    #     plane formats and forced linear layout (non-UBWC).
+    # =========================================================================
+    replace_once(
+        root / "src/freedreno/fdl/fd6_format_table.c",
+        "   _T_(X6R10_X6G10X6B10_420_UNORM, P010, WZYX), /* Gallium P010 */\n",
+        "   _T_(X6R10_X6G10X6B10_420_UNORM, P010, WZYX), /* Gallium P010 */\n"
+        "   _T_(X6G10_X6B10X6R10_420_UNORM, P010, WZYX), /* Vulkan P010 */\n",
+        "src/freedreno/fdl/fd6_format_table.c: expose FMT6_P010 for Vulkan P010",
+    )
+    replace_once(
+        root / "src/freedreno/fdl/fd6_view.cc",
+        "   case PIPE_FORMAT_G8_B8R8_420_UNORM:\n"
+        "   case PIPE_FORMAT_G8_B8_R8_420_UNORM:\n",
+        "   case PIPE_FORMAT_G8_B8R8_420_UNORM:\n"
+        "   case PIPE_FORMAT_G8_B8_R8_420_UNORM:\n"
+        "   case PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM:\n",
+        "src/freedreno/fdl/fd6_view.cc: YCbCr component swizzle for Vulkan P010",
+    )
+    replace_once(
+        root / "src/freedreno/vulkan/tu_image.cc",
+        "   case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:\n"
+        "      /* The 0'th plane of this format has a different UBWC compression */\n"
+        "      return !plane ? PIPE_FORMAT_Y8_UNORM : PIPE_FORMAT_R8G8_UNORM;\n",
+        "   case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:\n"
+        "      /* The 0'th plane of this format has a different UBWC compression */\n"
+        "      return !plane ? PIPE_FORMAT_Y8_UNORM : PIPE_FORMAT_R8G8_UNORM;\n"
+        "\n"
+        "   case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:\n"
+        "      /* Linear 16-bit per component Y + interleaved UV (DXGI_FORMAT_P010) */\n"
+        "      return !plane ? PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R16G16_UNORM;\n",
+        "src/freedreno/vulkan/tu_image.cc: P010 plane formats (R16_UNORM / R16G16_UNORM)",
+    )
+    replace_once(
+        root / "src/freedreno/vulkan/tu_image.cc",
+        "   if (format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||\n"
+        "       format == VK_FORMAT_G8B8G8R8_422_UNORM ||\n"
+        "       format == VK_FORMAT_B8G8R8G8_422_UNORM)\n"
+        "      return false;\n",
+        "   if (format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||\n"
+        "       format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 ||\n"
+        "       format == VK_FORMAT_G8B8G8R8_422_UNORM ||\n"
+        "       format == VK_FORMAT_B8G8R8G8_422_UNORM)\n"
+        "      return false;\n",
+        "src/freedreno/vulkan/tu_image.cc: force linear non-UBWC layout for FMT6_P010",
+    )
+    replace_once(
+        root / "src/freedreno/vulkan/tu_formats.cc",
+        "   if (!tiling_possible(vk_format) &&\n"
+        "       /* We don't actually support tiling for this format, but we need to\n"
+        "        * fake it as it's required by VK_KHR_sampler_ycbcr_conversion.\n"
+        "        */\n"
+        "       vk_format != VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM) {\n"
+        "      optimal = 0;\n"
+        "   }\n",
+        "   if (!tiling_possible(vk_format) &&\n"
+        "       /* We don't actually support tiling for these formats, but we need to\n"
+        "        * fake optimalTilingFeatures (backed by force_linear_tile) as\n"
+        "        * required by VK_KHR_sampler_ycbcr_conversion and DXVK P010.\n"
+        "        */\n"
+        "       vk_format != VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM &&\n"
+        "       vk_format != VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16) {\n"
+        "      optimal = 0;\n"
+        "   }\n",
+        "src/freedreno/vulkan/tu_formats.cc: advertise optimalTilingFeatures for linear-backed P010",
+    )
+
     print(
         "\nALL Mesa 27.0.0-devel (3b45ed48) Adreno 740 Turnip Vulkan 1.4 + Zink OpenGL 4.6 "
         "(WDDM MSM + Zero-Copy DXGI/GDI WSI + Hybrid PRR Sparse + Win32 ExtMem + "
