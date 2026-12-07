@@ -1221,8 +1221,14 @@ def main() -> None:
         "#include <directx/d3d12.h>\n",
         "#include <dxgi1_4.h>\n"
         "#include <d3d11.h>\n"
-        "#include <directx/d3d12.h>\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: include <d3d11.h> for DXGI flip-model zero-copy WSI",
+        "#include <directx/d3d12.h>\n"
+        "#ifdef FD_WDDM\n"
+        "#include \"util/os_time.h\"\n"
+        "#include \"vk_device.h\"\n"
+        "#include \"vk_fence.h\"\n"
+        "#include \"vk_sync.h\"\n"
+        "#endif\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: include <d3d11.h> and vk_sync headers for DXGI flip-model zero-copy WSI",
     )
     replace_once(
         wsi_win32,
@@ -1258,8 +1264,27 @@ def main() -> None:
         "      uint32_t shared_size;\n"
         "      bool active;\n"
         "   } d3d11;\n"
+        "   uint32_t next_image_index;\n"
         "#endif\n",
         "src/vulkan/wsi/wsi_common_win32.cpp: add D3D11 DXGI flip-model swapchain state",
+    )
+    replace_once(
+        wsi_win32,
+        "   } else {\n"
+        "      caps->surfaceCapabilities.minImageCount = 1;\n"
+        "      /* Software callbacke, there is no real maximum */\n"
+        "      caps->surfaceCapabilities.maxImageCount = 0;\n"
+        "   }\n",
+        "   } else {\n"
+        "#ifdef FD_WDDM\n"
+        "      caps->surfaceCapabilities.minImageCount = wsi_device->sw ? 1 : 2;\n"
+        "#else\n"
+        "      caps->surfaceCapabilities.minImageCount = 1;\n"
+        "#endif\n"
+        "      /* Software callbacke, there is no real maximum */\n"
+        "      caps->surfaceCapabilities.maxImageCount = 0;\n"
+        "   }\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: expose minImageCount=2 on FD_WDDM for proper multi-buffering",
     )
     replace_once(
         wsi_win32,
@@ -1580,6 +1605,48 @@ def main() -> None:
     )
     replace_once(
         wsi_win32,
+        "static bool\n"
+        "wsi_win32_find_idle_image(struct wsi_win32_swapchain *chain,\n"
+        "                          uint32_t *out_image_index)\n"
+        "{\n"
+        "   for (uint32_t i = 0; i < chain->base.image_count; i++) {\n"
+        "      if (chain->images[i].state == WSI_IMAGE_IDLE) {\n"
+        "         *out_image_index = i;\n"
+        "         chain->images[i].state = WSI_IMAGE_DRAWING;\n"
+        "         return true;\n"
+        "      }\n"
+        "   }\n"
+        "   return false;\n"
+        "}\n",
+        "static bool\n"
+        "wsi_win32_find_idle_image(struct wsi_win32_swapchain *chain,\n"
+        "                          uint32_t *out_image_index)\n"
+        "{\n"
+        "   uint32_t count = chain->base.image_count;\n"
+        "   if (count == 0)\n"
+        "      return false;\n"
+        "#ifdef FD_WDDM\n"
+        "   uint32_t start = chain->next_image_index % count;\n"
+        "#else\n"
+        "   uint32_t start = 0;\n"
+        "#endif\n"
+        "   for (uint32_t i = 0; i < count; i++) {\n"
+        "      uint32_t idx = (start + i) % count;\n"
+        "      if (chain->images[idx].state == WSI_IMAGE_IDLE) {\n"
+        "         *out_image_index = idx;\n"
+        "         chain->images[idx].state = WSI_IMAGE_DRAWING;\n"
+        "#ifdef FD_WDDM\n"
+        "         chain->next_image_index = (idx + 1) % count;\n"
+        "#endif\n"
+        "         return true;\n"
+        "      }\n"
+        "   }\n"
+        "   return false;\n"
+        "}\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: round-robin swapchain image acquisition to prevent single-buffer stalls & shared_tex races",
+    )
+    replace_once(
+        wsi_win32,
         "   /* Bail early if the swapchain is broken */\n"
         "   if (chain->status != VK_SUCCESS)\n"
         "      return chain->status;\n\n"
@@ -1614,6 +1681,15 @@ def main() -> None:
         "      return VK_ERROR_OUT_OF_DATE_KHR;\n"
         "   }\n"
         "   if (chain->d3d11.active && chain->d3d11.sc && image->d3d11.shared_tex) {\n"
+        "      if (chain->base.fences && chain->base.fences[image_index]) {\n"
+        "         VK_FROM_HANDLE(vk_fence, fence, chain->base.fences[image_index]);\n"
+        "         struct vk_device *vk_dev = vk_device_from_handle(chain->base.device);\n"
+        "         if (fence && vk_dev) {\n"
+        "            (void)vk_sync_wait(vk_dev, vk_fence_get_active_sync(fence), 0,\n"
+        "                               VK_SYNC_WAIT_PENDING,\n"
+        "                               os_time_get_absolute_timeout(500000000ULL));\n"
+        "         }\n"
+        "      }\n"
         "      ID3D11Texture2D *bb = NULL;\n"
         "      if (SUCCEEDED(chain->d3d11.sc->GetBuffer(0, WSI_IID_ID3D11Texture2D, (void **)&bb)) && bb) {\n"
         "         chain->d3d11.ctx->CopyResource(bb, image->d3d11.shared_tex);\n"
