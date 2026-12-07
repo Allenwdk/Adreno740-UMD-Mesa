@@ -501,6 +501,59 @@ esc_stats(unsigned nr)
    }
 }
 
+/* Standard WDDM process GPU scheduling priority -> Linux drm/msm 4-ring priority
+ * (0=REALTIME highest .. 3=LOW lowest). Uses Microsoft's documented
+ * gdi32!D3DKMTGetProcessSchedulingPriorityClass(GetCurrentProcess(), &cls) with
+ * zero hardcoded process names. Only applies when the Vulkan/Turnip caller asked
+ * for default/medium priority (prio == 2) so explicit VK_EXT_global_priority
+ * overrides are always preserved. */
+typedef NTSTATUS (APIENTRY *PFND3DKMT_GETPROCPRIO_LOCAL)(HANDLE hProcess, int *pPriority);
+
+static uint32_t
+fd_wddm_map_default_submitqueue_prio(uint32_t requested_prio)
+{
+   if (requested_prio != 2u)
+      return requested_prio;
+
+   static LONG s_init = 0;
+   static PFND3DKMT_GETPROCPRIO_LOCAL s_pfnGetProcPrio = NULL;
+   if (InterlockedCompareExchange(&s_init, 1, 0) == 0) {
+      HMODULE gdi = GetModuleHandleA("gdi32.dll");
+      if (!gdi)
+         gdi = LoadLibraryA("gdi32.dll");
+      if (gdi) {
+         s_pfnGetProcPrio = (PFND3DKMT_GETPROCPRIO_LOCAL)
+            GetProcAddress(gdi, "D3DKMTGetProcessSchedulingPriorityClass");
+      }
+      InterlockedExchange(&s_init, 2);
+   } else {
+      while (InterlockedCompareExchange(&s_init, 2, 2) != 2)
+         SwitchToThread();
+   }
+
+   if (!s_pfnGetProcPrio)
+      return requested_prio;
+
+   int wddm_cls = 2; /* D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL */
+   if (!NT_SUCCESS(s_pfnGetProcPrio(GetCurrentProcess(), &wddm_cls)))
+      return requested_prio;
+
+   switch (wddm_cls) {
+   case 5: /* D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (e.g. DWM compositor) */
+      return 0u;
+   case 4: /* D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH */
+   case 3: /* D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL (e.g. Game Mode / elevated) */
+      return 1u;
+   case 2: /* D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL */
+      return 2u;
+   case 1: /* D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL */
+   case 0: /* D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE */
+      return 3u;
+   default:
+      return requested_prio;
+   }
+}
+
 static int
 esc(int fd, unsigned nr, void *data, unsigned size)
 {
@@ -563,6 +616,11 @@ esc(int fd, unsigned nr, void *data, unsigned size)
    pkt.e.ret = 0;
    if (size && data)
       memcpy(pkt.e.data, data, size);
+   if (nr == DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_NEW &&
+       size >= sizeof(struct drm_msm_submitqueue)) {
+      struct drm_msm_submitqueue *sq_pkt = (struct drm_msm_submitqueue *)pkt.e.data;
+      sq_pkt->prio = fd_wddm_map_default_submitqueue_prio(sq_pkt->prio);
+   }
 
    int ret = fn(ctx, &pkt.e, sizeof(pkt.e));
    if (ret == 0) {
