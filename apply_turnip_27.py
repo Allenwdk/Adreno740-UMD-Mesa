@@ -2913,6 +2913,18 @@ def main() -> None:
         "   const struct fd_dev_info *info = cmd->device->physical_device->info;\n",
         "src/freedreno/vulkan/tu_clear_blit.cc: disable generic clear on 3D images (2d5d86f8)",
     )
+    tu_cmd_cc = root / "src/freedreno/vulkan/tu_cmd_buffer.cc"
+    replace_once(
+        tu_cmd_cc,
+        "      if (iview && !(iview->image->vk.create_flags &\n"
+        "                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&\n"
+        "          !iview->image->mem->bo &&\n",
+        "      if (iview && iview->image && iview->image->mem &&\n"
+        "          !(iview->image->vk.create_flags &\n"
+        "            VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&\n"
+        "          !iview->image->mem->bo &&\n",
+        "src/freedreno/vulkan/tu_cmd_buffer.cc: guard NULL image->mem on WDDM shared/swapchain images in tu_cmd_render",
+    )
 
     # =========================================================================
     # 13. Mesa 27.0 Zink OpenGL 4.6 WGL on Turnip 27.0 (adreno740_ogl[_x86].dll)
