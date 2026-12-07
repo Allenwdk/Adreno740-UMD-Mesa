@@ -3611,6 +3611,122 @@ def main() -> None:
         "src/freedreno/vulkan/tu_formats.cc: advertise optimalTilingFeatures for linear-backed P010",
     )
 
+    # =========================================================================
+    # 14. Win32 VS_VERSION_INFO (27.0.0.0) for adreno740_ogl.dll & vulkan_freedreno.dll
+    #     Fixes GetFileVersionInfoSizeW() probes (e.g. Minecraft Sodium D3DKMT OpenGL ICD
+    #     version check) cleanly without requiring a Meson cross-file windres entry.
+    # =========================================================================
+    wgl_rc = root / "src/gallium/targets/wgl/adreno740_ogl.rc"
+    wgl_rc_content = (
+        "1 VERSIONINFO\n"
+        "FILEVERSION     27,0,0,0\n"
+        "PRODUCTVERSION  27,0,0,0\n"
+        "FILEFLAGSMASK   0x3fL\n"
+        "FILEFLAGS       0x0L\n"
+        "FILEOS          0x40004L\n"
+        "FILETYPE        0x2L\n"
+        "FILESUBTYPE     0x0L\n"
+        "BEGIN\n"
+        "    BLOCK \"StringFileInfo\"\n"
+        "    BEGIN\n"
+        "        BLOCK \"040904B0\"\n"
+        "        BEGIN\n"
+        "            VALUE \"CompanyName\",      \"SharkyWoA / Mesa\\0\"\n"
+        "            VALUE \"FileDescription\",  \"Adreno 740 OpenGL 4.6 Zink ICD (Mesa 27.0)\\0\"\n"
+        "            VALUE \"FileVersion\",      \"27.0.0.0\\0\"\n"
+        "            VALUE \"InternalName\",     \"adreno740_ogl.dll\\0\"\n"
+        "            VALUE \"OriginalFilename\", \"adreno740_ogl.dll\\0\"\n"
+        "            VALUE \"ProductName\",      \"Mesa 27.0 Zink OpenGL ICD\\0\"\n"
+        "            VALUE \"ProductVersion\",   \"27.0.0.0\\0\"\n"
+        "        END\n"
+        "    END\n"
+        "    BLOCK \"VarFileInfo\"\n"
+        "    BEGIN\n"
+        "        VALUE \"Translation\", 0x0409, 1200\n"
+        "    END\n"
+        "END\n"
+    )
+    if not wgl_rc.is_file() or wgl_rc.read_text(encoding="utf-8") != wgl_rc_content:
+        wgl_rc.write_text(wgl_rc_content, encoding="utf-8")
+        print("[OK] src/gallium/targets/wgl/adreno740_ogl.rc: write Win32 VS_VERSION_INFO (27.0.0.0)")
+    else:
+        print("[already] src/gallium/targets/wgl/adreno740_ogl.rc")
+
+    replace_once(
+        root / "src/gallium/targets/wgl/meson.build",
+        "gallium_wgl_name = get_option('gallium-wgl-dll-name')\n"
+        "libgallium_wgl = shared_library(\n"
+        "  gallium_wgl_name,\n"
+        "  ['wgl.c'],\n",
+        "gallium_wgl_name = get_option('gallium-wgl-dll-name')\n"
+        "wgl_sources = ['wgl.c']\n"
+        "_wgl_windres = find_program('aarch64-w64-mingw32-windres', 'i686-w64-mingw32-windres', 'llvm-windres', 'windres', required : false)\n"
+        "if _wgl_windres.found()\n"
+        "  wgl_sources += custom_target(\n"
+        "    'adreno740_ogl.res',\n"
+        "    input : 'adreno740_ogl.rc',\n"
+        "    output : 'adreno740_ogl.res',\n"
+        "    command : [_wgl_windres, '-O', 'res', '-i', '@INPUT@', '-o', '@OUTPUT@'],\n"
+        "  )\n"
+        "endif\n"
+        "libgallium_wgl = shared_library(\n"
+        "  gallium_wgl_name,\n"
+        "  wgl_sources,\n",
+        "src/gallium/targets/wgl/meson.build: embed Win32 VS_VERSION_INFO into adreno740_ogl.dll",
+    )
+
+    vk_rc = root / "src/freedreno/vulkan/vulkan_freedreno.rc"
+    vk_rc_content = (
+        "1 VERSIONINFO\n"
+        "FILEVERSION     27,0,0,0\n"
+        "PRODUCTVERSION  27,0,0,0\n"
+        "FILEFLAGSMASK   0x3fL\n"
+        "FILEFLAGS       0x0L\n"
+        "FILEOS          0x40004L\n"
+        "FILETYPE        0x2L\n"
+        "FILESUBTYPE     0x0L\n"
+        "BEGIN\n"
+        "    BLOCK \"StringFileInfo\"\n"
+        "    BEGIN\n"
+        "        BLOCK \"040904B0\"\n"
+        "        BEGIN\n"
+        "            VALUE \"CompanyName\",      \"SharkyWoA / Mesa\\0\"\n"
+        "            VALUE \"FileDescription\",  \"Adreno 740 Vulkan 1.4 Turnip ICD (Mesa 27.0)\\0\"\n"
+        "            VALUE \"FileVersion\",      \"27.0.0.0\\0\"\n"
+        "            VALUE \"InternalName\",     \"vulkan_freedreno.dll\\0\"\n"
+        "            VALUE \"OriginalFilename\", \"vulkan_freedreno.dll\\0\"\n"
+        "            VALUE \"ProductName\",      \"Mesa 27.0 Turnip Vulkan ICD\\0\"\n"
+        "            VALUE \"ProductVersion\",   \"27.0.0.0\\0\"\n"
+        "        END\n"
+        "    END\n"
+        "    BLOCK \"VarFileInfo\"\n"
+        "    BEGIN\n"
+        "        VALUE \"Translation\", 0x0409, 1200\n"
+        "    END\n"
+        "END\n"
+    )
+    if not vk_rc.is_file() or vk_rc.read_text(encoding="utf-8") != vk_rc_content:
+        vk_rc.write_text(vk_rc_content, encoding="utf-8")
+        print("[OK] src/freedreno/vulkan/vulkan_freedreno.rc: write Win32 VS_VERSION_INFO (27.0.0.0)")
+    else:
+        print("[already] src/freedreno/vulkan/vulkan_freedreno.rc")
+
+    replace_once(
+        tu_meson,
+        "  libtu_files += files('../drm/wddm/fd_wddm.c')\n",
+        "  libtu_files += files('../drm/wddm/fd_wddm.c')\n"
+        "  _tu_windres = find_program('aarch64-w64-mingw32-windres', 'i686-w64-mingw32-windres', 'llvm-windres', 'windres', required : false)\n"
+        "  if _tu_windres.found()\n"
+        "    libtu_files += custom_target(\n"
+        "      'vulkan_freedreno.res',\n"
+        "      input : 'vulkan_freedreno.rc',\n"
+        "      output : 'vulkan_freedreno.res',\n"
+        "      command : [_tu_windres, '-O', 'res', '-i', '@INPUT@', '-o', '@OUTPUT@'],\n"
+        "    )\n"
+        "  endif\n",
+        "src/freedreno/vulkan/meson.build: embed Win32 VS_VERSION_INFO into vulkan_freedreno.dll",
+    )
+
     print(
         "\nALL Mesa 27.0.0-devel (3b45ed48) Adreno 740 Turnip Vulkan 1.4 + Zink OpenGL 4.6 "
         "(WDDM MSM + Zero-Copy DXGI/GDI WSI + Hybrid PRR Sparse + Win32 ExtMem + "
