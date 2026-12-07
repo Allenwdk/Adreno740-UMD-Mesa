@@ -110,7 +110,107 @@ struct fd_wddm_kmt_ctx {
    PFND3DKMT_QUERYRESOURCEINFO pfnQueryResourceInfo;
    PFND3DKMT_OPENRESOURCE pfnOpenResource;
    PFND3DKMT_DESTROYALLOCATION pfnDestroyAllocation;
+   PFND3DKMT_CREATECONTEXT pfnCreateContext;
+   PFND3DKMT_DESTROYCONTEXT pfnDestroyContext;
+   PFND3DKMT_RENDER pfnRender;
+   D3DKMT_HANDLE hTelemContext;
+   void *telemCmdBuf;
+   UINT telemCmdBufSize;
+   UINT telemAllocListSize;
+   UINT telemPatchListSize;
+   LONG telemTried;
+   LONG telemFailCount;
+   LONG telemLock;
+   LONGLONG lastTelemQpc;
+   LONGLONG qpcFreq;
 };
+
+/* Fire-and-forget Node 0 (3D) telemetry ping carrying A740_TELEM_MAGIC ('TELM') so
+ * Windows Task Manager reports real per-process GMU GPU utilization for EVERY Vulkan,
+ * OpenGL (Zink), and D3D11 (DXVK) process without blocking rendering. */
+static void
+fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
+{
+   if (!k || !k->pfnCreateContext || !k->pfnRender || k->qpcFreq <= 0)
+      return;
+   if (k->telemTried && !k->hTelemContext)
+      return;
+
+   LARGE_INTEGER now;
+   QueryPerformanceCounter(&now);
+   LONGLONG minTicks = (k->qpcFreq * 8LL) / 1000LL; /* <= 1 ping per 8 ms */
+   if (k->lastTelemQpc > 0 && (now.QuadPart - k->lastTelemQpc) < minTicks)
+      return;
+
+   if (InterlockedCompareExchange(&k->telemLock, 1, 0) != 0)
+      return;
+
+   if (k->lastTelemQpc > 0 && (now.QuadPart - k->lastTelemQpc) < minTicks) {
+      InterlockedExchange(&k->telemLock, 0);
+      return;
+   }
+
+   if (!k->hTelemContext && !k->telemTried) {
+      k->telemTried = 1;
+      D3DKMT_CREATECONTEXT cc;
+      memset(&cc, 0, sizeof(cc));
+      cc.hDevice = k->hDevice;
+      cc.NodeOrdinal = 0;    /* A740_NODE_3D (Task Manager primary 3D engine) */
+      cc.EngineAffinity = 1;
+      if (NT_SUCCESS(k->pfnCreateContext(&cc)) && cc.hContext &&
+          cc.pCommandBuffer && cc.CommandBufferSize >= 8u) {
+         k->hTelemContext = cc.hContext;
+         k->telemCmdBuf = cc.pCommandBuffer;
+         k->telemCmdBufSize = cc.CommandBufferSize;
+         k->telemAllocListSize = cc.AllocationListSize;
+         k->telemPatchListSize = cc.PatchLocationListSize;
+      } else if (cc.hContext && k->pfnDestroyContext) {
+         D3DKMT_DESTROYCONTEXT dc;
+         memset(&dc, 0, sizeof(dc));
+         dc.hContext = cc.hContext;
+         k->pfnDestroyContext(&dc);
+      }
+   }
+
+   if (k->hTelemContext && k->telemCmdBuf && k->telemCmdBufSize >= 8u) {
+      ((UINT *)k->telemCmdBuf)[0] = 0x54454C4Du; /* A740_TELEM_MAGIC ('TELM') */
+      ((UINT *)k->telemCmdBuf)[1] = GetCurrentProcessId();
+
+      D3DKMT_RENDER rc;
+      memset(&rc, 0, sizeof(rc));
+      rc.hContext = k->hTelemContext;
+      rc.CommandOffset = 0;
+      rc.CommandLength = 8;
+      rc.NewCommandBufferSize = k->telemCmdBufSize;
+      rc.NewAllocationListSize = k->telemAllocListSize;
+      rc.NewPatchLocationListSize = k->telemPatchListSize;
+
+      k->lastTelemQpc = now.QuadPart;
+      if (NT_SUCCESS(k->pfnRender(&rc))) {
+         k->telemFailCount = 0;
+         if (rc.pNewCommandBuffer) {
+            k->telemCmdBuf = rc.pNewCommandBuffer;
+            if (rc.NewCommandBufferSize >= 8u)
+               k->telemCmdBufSize = rc.NewCommandBufferSize;
+         }
+         if (rc.QueuedBufferCount >= 3u) {
+            /* Back off slightly if EngThread already has telemetry buffers queued */
+            k->lastTelemQpc = now.QuadPart + minTicks;
+         }
+      } else {
+         if (++k->telemFailCount >= 4 && k->pfnDestroyContext) {
+            D3DKMT_DESTROYCONTEXT dc;
+            memset(&dc, 0, sizeof(dc));
+            dc.hContext = k->hTelemContext;
+            k->pfnDestroyContext(&dc);
+            k->hTelemContext = 0;
+            k->telemCmdBuf = NULL;
+         }
+      }
+   }
+
+   InterlockedExchange(&k->telemLock, 0);
+}
 
 static int
 fd_wddm_kmt_escape(void *ctx, void *data, unsigned size)
@@ -134,6 +234,14 @@ fd_wddm_kmt_cleanup(void *ctx)
    struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
    if (!k)
       return;
+   if (k->hTelemContext && k->pfnDestroyContext) {
+      D3DKMT_DESTROYCONTEXT dc;
+      memset(&dc, 0, sizeof(dc));
+      dc.hContext = k->hTelemContext;
+      k->pfnDestroyContext(&dc);
+      k->hTelemContext = 0;
+      k->telemCmdBuf = NULL;
+   }
    if (k->hDevice && k->pfnDestroyDevice) {
       D3DKMT_DESTROYDEVICE dd;
       memset(&dd, 0, sizeof(dd));
@@ -296,6 +404,17 @@ fd_wddm_open_kmt(void)
       (PFND3DKMT_OPENRESOURCE)GetProcAddress(gdi32, "D3DKMTOpenResource");
    k->pfnDestroyAllocation =
       (PFND3DKMT_DESTROYALLOCATION)GetProcAddress(gdi32, "D3DKMTDestroyAllocation");
+   k->pfnCreateContext =
+      (PFND3DKMT_CREATECONTEXT)GetProcAddress(gdi32, "D3DKMTCreateContext");
+   k->pfnDestroyContext =
+      (PFND3DKMT_DESTROYCONTEXT)GetProcAddress(gdi32, "D3DKMTDestroyContext");
+   k->pfnRender =
+      (PFND3DKMT_RENDER)GetProcAddress(gdi32, "D3DKMTRender");
+   {
+      LARGE_INTEGER freq;
+      if (QueryPerformanceFrequency(&freq))
+         k->qpcFreq = freq.QuadPart;
+   }
 
    int fd = fd_wddm_open_internal(fd_wddm_kmt_escape, k, fd_wddm_kmt_cleanup);
    if (fd < 0)
@@ -664,6 +783,8 @@ esc(int fd, unsigned nr, void *data, unsigned size)
                   fds[i].bo_madv_sent[ma->handle] = 0u;
                ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
             }
+         } else if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT && fn == fd_wddm_kmt_escape) {
+            fd_wddm_kmt_notify_telemetry((struct fd_wddm_kmt_ctx *)ctx);
          }
       }
    } else {

@@ -1221,8 +1221,14 @@ def main() -> None:
         "#include <directx/d3d12.h>\n",
         "#include <dxgi1_4.h>\n"
         "#include <d3d11.h>\n"
-        "#include <directx/d3d12.h>\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: include <d3d11.h> for DXGI flip-model zero-copy WSI",
+        "#include <directx/d3d12.h>\n"
+        "#ifdef FD_WDDM\n"
+        "#include \"util/os_time.h\"\n"
+        "#include \"vk_device.h\"\n"
+        "#include \"vk_fence.h\"\n"
+        "#include \"vk_sync.h\"\n"
+        "#endif\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: include <d3d11.h> and vk_sync headers for DXGI flip-model zero-copy WSI",
     )
     replace_once(
         wsi_win32,
@@ -1258,8 +1264,27 @@ def main() -> None:
         "      uint32_t shared_size;\n"
         "      bool active;\n"
         "   } d3d11;\n"
+        "   uint32_t next_image_index;\n"
         "#endif\n",
         "src/vulkan/wsi/wsi_common_win32.cpp: add D3D11 DXGI flip-model swapchain state",
+    )
+    replace_once(
+        wsi_win32,
+        "   } else {\n"
+        "      caps->surfaceCapabilities.minImageCount = 1;\n"
+        "      /* Software callbacke, there is no real maximum */\n"
+        "      caps->surfaceCapabilities.maxImageCount = 0;\n"
+        "   }\n",
+        "   } else {\n"
+        "#ifdef FD_WDDM\n"
+        "      caps->surfaceCapabilities.minImageCount = wsi_device->sw ? 1 : 2;\n"
+        "#else\n"
+        "      caps->surfaceCapabilities.minImageCount = 1;\n"
+        "#endif\n"
+        "      /* Software callbacke, there is no real maximum */\n"
+        "      caps->surfaceCapabilities.maxImageCount = 0;\n"
+        "   }\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: expose minImageCount=2 on FD_WDDM for proper multi-buffering",
     )
     replace_once(
         wsi_win32,
@@ -1580,6 +1605,48 @@ def main() -> None:
     )
     replace_once(
         wsi_win32,
+        "static bool\n"
+        "wsi_win32_find_idle_image(struct wsi_win32_swapchain *chain,\n"
+        "                          uint32_t *out_image_index)\n"
+        "{\n"
+        "   for (uint32_t i = 0; i < chain->base.image_count; i++) {\n"
+        "      if (chain->images[i].state == WSI_IMAGE_IDLE) {\n"
+        "         *out_image_index = i;\n"
+        "         chain->images[i].state = WSI_IMAGE_DRAWING;\n"
+        "         return true;\n"
+        "      }\n"
+        "   }\n"
+        "   return false;\n"
+        "}\n",
+        "static bool\n"
+        "wsi_win32_find_idle_image(struct wsi_win32_swapchain *chain,\n"
+        "                          uint32_t *out_image_index)\n"
+        "{\n"
+        "   uint32_t count = chain->base.image_count;\n"
+        "   if (count == 0)\n"
+        "      return false;\n"
+        "#ifdef FD_WDDM\n"
+        "   uint32_t start = chain->next_image_index % count;\n"
+        "#else\n"
+        "   uint32_t start = 0;\n"
+        "#endif\n"
+        "   for (uint32_t i = 0; i < count; i++) {\n"
+        "      uint32_t idx = (start + i) % count;\n"
+        "      if (chain->images[idx].state == WSI_IMAGE_IDLE) {\n"
+        "         *out_image_index = idx;\n"
+        "         chain->images[idx].state = WSI_IMAGE_DRAWING;\n"
+        "#ifdef FD_WDDM\n"
+        "         chain->next_image_index = (idx + 1) % count;\n"
+        "#endif\n"
+        "         return true;\n"
+        "      }\n"
+        "   }\n"
+        "   return false;\n"
+        "}\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: round-robin swapchain image acquisition to prevent single-buffer stalls & shared_tex races",
+    )
+    replace_once(
+        wsi_win32,
         "   /* Bail early if the swapchain is broken */\n"
         "   if (chain->status != VK_SUCCESS)\n"
         "      return chain->status;\n\n"
@@ -1614,6 +1681,15 @@ def main() -> None:
         "      return VK_ERROR_OUT_OF_DATE_KHR;\n"
         "   }\n"
         "   if (chain->d3d11.active && chain->d3d11.sc && image->d3d11.shared_tex) {\n"
+        "      if (chain->base.fences && chain->base.fences[image_index]) {\n"
+        "         VK_FROM_HANDLE(vk_fence, fence, chain->base.fences[image_index]);\n"
+        "         struct vk_device *vk_dev = vk_device_from_handle(chain->base.device);\n"
+        "         if (fence && vk_dev) {\n"
+        "            (void)vk_sync_wait(vk_dev, vk_fence_get_active_sync(fence), 0,\n"
+        "                               VK_SYNC_WAIT_PENDING,\n"
+        "                               os_time_get_absolute_timeout(500000000ULL));\n"
+        "         }\n"
+        "      }\n"
         "      ID3D11Texture2D *bb = NULL;\n"
         "      if (SUCCEEDED(chain->d3d11.sc->GetBuffer(0, WSI_IID_ID3D11Texture2D, (void **)&bb)) && bb) {\n"
         "         chain->d3d11.ctx->CopyResource(bb, image->d3d11.shared_tex);\n"
@@ -3533,6 +3609,122 @@ def main() -> None:
         "      optimal = 0;\n"
         "   }\n",
         "src/freedreno/vulkan/tu_formats.cc: advertise optimalTilingFeatures for linear-backed P010",
+    )
+
+    # =========================================================================
+    # 14. Win32 VS_VERSION_INFO (27.0.0.0) for adreno740_ogl.dll & vulkan_freedreno.dll
+    #     Fixes GetFileVersionInfoSizeW() probes (e.g. Minecraft Sodium D3DKMT OpenGL ICD
+    #     version check) cleanly without requiring a Meson cross-file windres entry.
+    # =========================================================================
+    wgl_rc = root / "src/gallium/targets/wgl/adreno740_ogl.rc"
+    wgl_rc_content = (
+        "1 VERSIONINFO\n"
+        "FILEVERSION     27,0,0,0\n"
+        "PRODUCTVERSION  27,0,0,0\n"
+        "FILEFLAGSMASK   0x3fL\n"
+        "FILEFLAGS       0x0L\n"
+        "FILEOS          0x40004L\n"
+        "FILETYPE        0x2L\n"
+        "FILESUBTYPE     0x0L\n"
+        "BEGIN\n"
+        "    BLOCK \"StringFileInfo\"\n"
+        "    BEGIN\n"
+        "        BLOCK \"040904B0\"\n"
+        "        BEGIN\n"
+        "            VALUE \"CompanyName\",      \"SharkyWoA / Mesa\\0\"\n"
+        "            VALUE \"FileDescription\",  \"Adreno 740 OpenGL 4.6 Zink ICD (Mesa 27.0)\\0\"\n"
+        "            VALUE \"FileVersion\",      \"27.0.0.0\\0\"\n"
+        "            VALUE \"InternalName\",     \"adreno740_ogl.dll\\0\"\n"
+        "            VALUE \"OriginalFilename\", \"adreno740_ogl.dll\\0\"\n"
+        "            VALUE \"ProductName\",      \"Mesa 27.0 Zink OpenGL ICD\\0\"\n"
+        "            VALUE \"ProductVersion\",   \"27.0.0.0\\0\"\n"
+        "        END\n"
+        "    END\n"
+        "    BLOCK \"VarFileInfo\"\n"
+        "    BEGIN\n"
+        "        VALUE \"Translation\", 0x0409, 1200\n"
+        "    END\n"
+        "END\n"
+    )
+    if not wgl_rc.is_file() or wgl_rc.read_text(encoding="utf-8") != wgl_rc_content:
+        wgl_rc.write_text(wgl_rc_content, encoding="utf-8")
+        print("[OK] src/gallium/targets/wgl/adreno740_ogl.rc: write Win32 VS_VERSION_INFO (27.0.0.0)")
+    else:
+        print("[already] src/gallium/targets/wgl/adreno740_ogl.rc")
+
+    replace_once(
+        root / "src/gallium/targets/wgl/meson.build",
+        "gallium_wgl_name = get_option('gallium-wgl-dll-name')\n"
+        "libgallium_wgl = shared_library(\n"
+        "  gallium_wgl_name,\n"
+        "  ['wgl.c'],\n",
+        "gallium_wgl_name = get_option('gallium-wgl-dll-name')\n"
+        "wgl_sources = ['wgl.c']\n"
+        "_wgl_windres = find_program('aarch64-w64-mingw32-windres', 'i686-w64-mingw32-windres', 'llvm-windres', 'windres', required : false)\n"
+        "if _wgl_windres.found()\n"
+        "  wgl_sources += custom_target(\n"
+        "    'adreno740_ogl.res',\n"
+        "    input : 'adreno740_ogl.rc',\n"
+        "    output : 'adreno740_ogl.res',\n"
+        "    command : [_wgl_windres, '-O', 'res', '-i', '@INPUT@', '-o', '@OUTPUT@'],\n"
+        "  )\n"
+        "endif\n"
+        "libgallium_wgl = shared_library(\n"
+        "  gallium_wgl_name,\n"
+        "  wgl_sources,\n",
+        "src/gallium/targets/wgl/meson.build: embed Win32 VS_VERSION_INFO into adreno740_ogl.dll",
+    )
+
+    vk_rc = root / "src/freedreno/vulkan/vulkan_freedreno.rc"
+    vk_rc_content = (
+        "1 VERSIONINFO\n"
+        "FILEVERSION     27,0,0,0\n"
+        "PRODUCTVERSION  27,0,0,0\n"
+        "FILEFLAGSMASK   0x3fL\n"
+        "FILEFLAGS       0x0L\n"
+        "FILEOS          0x40004L\n"
+        "FILETYPE        0x2L\n"
+        "FILESUBTYPE     0x0L\n"
+        "BEGIN\n"
+        "    BLOCK \"StringFileInfo\"\n"
+        "    BEGIN\n"
+        "        BLOCK \"040904B0\"\n"
+        "        BEGIN\n"
+        "            VALUE \"CompanyName\",      \"SharkyWoA / Mesa\\0\"\n"
+        "            VALUE \"FileDescription\",  \"Adreno 740 Vulkan 1.4 Turnip ICD (Mesa 27.0)\\0\"\n"
+        "            VALUE \"FileVersion\",      \"27.0.0.0\\0\"\n"
+        "            VALUE \"InternalName\",     \"vulkan_freedreno.dll\\0\"\n"
+        "            VALUE \"OriginalFilename\", \"vulkan_freedreno.dll\\0\"\n"
+        "            VALUE \"ProductName\",      \"Mesa 27.0 Turnip Vulkan ICD\\0\"\n"
+        "            VALUE \"ProductVersion\",   \"27.0.0.0\\0\"\n"
+        "        END\n"
+        "    END\n"
+        "    BLOCK \"VarFileInfo\"\n"
+        "    BEGIN\n"
+        "        VALUE \"Translation\", 0x0409, 1200\n"
+        "    END\n"
+        "END\n"
+    )
+    if not vk_rc.is_file() or vk_rc.read_text(encoding="utf-8") != vk_rc_content:
+        vk_rc.write_text(vk_rc_content, encoding="utf-8")
+        print("[OK] src/freedreno/vulkan/vulkan_freedreno.rc: write Win32 VS_VERSION_INFO (27.0.0.0)")
+    else:
+        print("[already] src/freedreno/vulkan/vulkan_freedreno.rc")
+
+    replace_once(
+        tu_meson,
+        "  libtu_files += files('../drm/wddm/fd_wddm.c')\n",
+        "  libtu_files += files('../drm/wddm/fd_wddm.c')\n"
+        "  _tu_windres = find_program('aarch64-w64-mingw32-windres', 'i686-w64-mingw32-windres', 'llvm-windres', 'windres', required : false)\n"
+        "  if _tu_windres.found()\n"
+        "    libtu_files += custom_target(\n"
+        "      'vulkan_freedreno.res',\n"
+        "      input : 'vulkan_freedreno.rc',\n"
+        "      output : 'vulkan_freedreno.res',\n"
+        "      command : [_tu_windres, '-O', 'res', '-i', '@INPUT@', '-o', '@OUTPUT@'],\n"
+        "    )\n"
+        "  endif\n",
+        "src/freedreno/vulkan/meson.build: embed Win32 VS_VERSION_INFO into vulkan_freedreno.dll",
     )
 
     print(
