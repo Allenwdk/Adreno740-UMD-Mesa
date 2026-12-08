@@ -369,17 +369,23 @@ def main() -> None:
         "regcomp(regex_t *r, const char *s, int f)\n"
         "{\n"
         "   (void)f;\n"
-        "   if (!r || !s || !*s)\n"
-        "      return REG_NOMATCH;\n"
+        "   if (!r || !s || !*s) {\n"
+        "      if (r)\n"
+        "         r->pattern = NULL;\n"
+        "      return 0;\n"
+        "   }\n"
         "   /* Only literal '|'-separated alternatives (e.g. \"DXVK|vkd3d\") are supported\n"
-        "    * without a regex engine; reject ERE metacharacters cleanly.\n"
+        "    * without a regex engine. Return 0 with r->pattern = NULL on ERE metacharacters\n"
+        "    * so xmlconfig.c proceeds to regexec() -> REG_NOMATCH and skips the app;\n"
+        "    * returning non-zero from regcomp() causes xmlconfig.c to log a warning and\n"
+        "    * skip setting data->ignoringApp, leaking every regex/'.exe' rule globally.\n"
         "    */\n"
         "   if (strpbrk(s, \".^$[]()\\\\*+?{}\") != NULL) {\n"
         "      r->pattern = NULL;\n"
-        "      return REG_NOMATCH;\n"
+        "      return 0;\n"
         "   }\n"
         "   r->pattern = strdup(s);\n"
-        "   return r->pattern ? 0 : REG_NOMATCH;\n"
+        "   return 0;\n"
         "}\n"
         "static inline int\n"
         "regexec(const regex_t *r, const char *s, size_t n, void *p, int f)\n"
@@ -2572,6 +2578,66 @@ def main() -> None:
         "      .EXT_image_sliced_view_of_3d = true,\n"
         "      .EXT_image_view_min_lod = true,\n",
         "src/freedreno/vulkan/tu_device.cc: advertise VK_EXT_image_sliced_view_of_3d (4e18490c)",
+    )
+    replace_once(
+        tu_dev_cc,
+        "#ifdef TU_USE_WSI_PLATFORM\n"
+        "      .KHR_present_id = true,\n"
+        "      .KHR_present_id2 = true,\n"
+        "      .KHR_present_wait = true,\n"
+        "      .KHR_present_wait2 = true,\n"
+        "#endif\n",
+        "#if defined(TU_USE_WSI_PLATFORM) && !defined(VK_USE_PLATFORM_WIN32_KHR)\n"
+        "      .KHR_present_id = true,\n"
+        "      .KHR_present_id2 = true,\n"
+        "      .KHR_present_wait = true,\n"
+        "      .KHR_present_wait2 = true,\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: do not advertise unimplemented VK_KHR_present_id/wait on Win32 WSI",
+    )
+    replace_once(
+        tu_dev_cc,
+        "#ifdef TU_USE_WSI_PLATFORM\n"
+        "   /* VK_KHR_present_id */\n"
+        "   features->presentId = true;\n"
+        "\n"
+        "   /* VK_KHR_present_wait */\n"
+        "   features->presentWait = true;\n"
+        "#endif\n",
+        "#if defined(TU_USE_WSI_PLATFORM) && !defined(VK_USE_PLATFORM_WIN32_KHR)\n"
+        "   /* VK_KHR_present_id */\n"
+        "   features->presentId = true;\n"
+        "\n"
+        "   /* VK_KHR_present_wait */\n"
+        "   features->presentWait = true;\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: gate presentId/presentWait features off on Win32 WSI",
+    )
+    replace_once(
+        tu_dev_cc,
+        "#ifdef TU_USE_WSI_PLATFORM\n"
+        "   /* VK_KHR_swapchain_maintenance1 */\n"
+        "   features->swapchainMaintenance1 = true;\n"
+        "\n"
+        "   /* VK_KHR_present_id2 */\n"
+        "   features->presentId2 = true;\n"
+        "\n"
+        "   /* VK_KHR_present_wait2 */\n"
+        "   features->presentWait2 = true;\n"
+        "#endif\n",
+        "#ifdef TU_USE_WSI_PLATFORM\n"
+        "   /* VK_KHR_swapchain_maintenance1 */\n"
+        "   features->swapchainMaintenance1 = true;\n"
+        "\n"
+        "#ifndef VK_USE_PLATFORM_WIN32_KHR\n"
+        "   /* VK_KHR_present_id2 */\n"
+        "   features->presentId2 = true;\n"
+        "\n"
+        "   /* VK_KHR_present_wait2 */\n"
+        "   features->presentWait2 = true;\n"
+        "#endif\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: gate presentId2/presentWait2 features off on Win32 WSI",
     )
     replace_once(
         tu_dev_cc,
