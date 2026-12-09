@@ -127,26 +127,30 @@ def main() -> None:
     #    - Export Vulkan ICD entrypoints via vulkan_api_def + no lib prefix on Windows
     # =========================================================================
     tu_meson = root / "src/freedreno/vulkan/meson.build"
-    replace_once(
-        tu_meson,
-        "if system_has_kms_drm and not with_platform_android\n"
-        "  tu_wsi = true\n"
-        "endif\n",
-        "if system_has_kms_drm and not with_platform_android\n"
-        "  tu_wsi = true\n"
-        "endif\n\n"
-        "if with_platform_windows\n"
-        "  tu_wsi = true\n"
-        "  tu_flags += '-DVK_USE_PLATFORM_WIN32_KHR'\n"
-        "  libtu_files += files('../drm/wddm/fd_wddm.c')\n"
-        "  tu_deps += [\n"
-        "    dep_ws2_32,\n"
-        "    cc.find_library('gdi32'),\n"
-        "    cc.find_library('ole32'),\n"
-        "  ]\n"
-        "endif\n",
-        "src/freedreno/vulkan/meson.build: wire Win32 WSI, fd_wddm.c, and Windows libs",
-    )
+    tu_wddm_source = "  libtu_files += files('../drm/wddm/fd_wddm.c')\n"
+    # The VERSIONINFO step extends this block. Check its source entry before
+    # inserting it so a second run does not add another Win32 WSI block.
+    if tu_wddm_source not in tu_meson.read_text(encoding="utf-8"):
+        replace_once(
+            tu_meson,
+            "if system_has_kms_drm and not with_platform_android\n"
+            "  tu_wsi = true\n"
+            "endif\n",
+            "if system_has_kms_drm and not with_platform_android\n"
+            "  tu_wsi = true\n"
+            "endif\n\n"
+            "if with_platform_windows\n"
+            "  tu_wsi = true\n"
+            "  tu_flags += '-DVK_USE_PLATFORM_WIN32_KHR'\n"
+            f"{tu_wddm_source}"
+            "  tu_deps += [\n"
+            "    dep_ws2_32,\n"
+            "    cc.find_library('gdi32'),\n"
+            "    cc.find_library('ole32'),\n"
+            "  ]\n"
+            "endif\n",
+            "src/freedreno/vulkan/meson.build: wire Win32 WSI, fd_wddm.c, and Windows libs",
+        )
     replace_once(
         tu_meson,
         "  gnu_symbol_visibility : 'hidden',\n"
@@ -2977,6 +2981,46 @@ def main() -> None:
         "#endif\n",
         "src/freedreno/vulkan/tu_buffer.cc: advertise OPAQUE_WIN32_KMT external buffer support",
     )
+    replace_once(
+        root / "src/freedreno/vulkan/tu_buffer.cc",
+        "      } else {\n"
+        "         buffer->bo = NULL;\n"
+        "      }\n\n"
+        "      TU_RMV(buffer_bind, dev, buffer);\n\n"
+        "      vk_address_binding_report(&instance->vk, &buffer->vk.base,\n"
+        "                                buffer->bo->iova, buffer->bo->size,\n"
+        "                                VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);\n",
+        "      } else {\n"
+        "         buffer->bo = NULL;\n"
+        "         buffer->vk.device_address = 0;\n"
+        "         buffer->bo_size = 0;\n"
+        "      }\n\n"
+        "      TU_RMV(buffer_bind, dev, buffer);\n\n"
+        "      if (buffer->bo) {\n"
+        "         vk_address_binding_report(&instance->vk, &buffer->vk.base,\n"
+        "                                   buffer->bo->iova, buffer->bo->size,\n"
+        "                                   VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);\n"
+        "      }\n",
+        "src/freedreno/vulkan/tu_buffer.cc: guard vk_address_binding_report when mem/bo is NULL in tu_BindBufferMemory2",
+    )
+    replace_once(
+        root / "src/vulkan/wsi/wsi_common.c",
+        "   VkMemoryAllocateInfo buf_mem_info = {\n"
+        "      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,\n"
+        "      .pNext = &buf_mem_dedicated_info,\n"
+        "      .allocationSize = reqs.size,\n"
+        "      .memoryTypeIndex =\n"
+        "         info->select_blit_dst_memory_type(wsi, reqs.memoryTypeBits),\n"
+        "   };\n",
+        "   VkMemoryAllocateInfo buf_mem_info = {\n"
+        "      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,\n"
+        "      .pNext = &buf_mem_dedicated_info,\n"
+        "      .allocationSize = MAX2(reqs.size, 64),\n"
+        "      .memoryTypeIndex =\n"
+        "         info->select_blit_dst_memory_type(wsi, reqs.memoryTypeBits),\n"
+        "   };\n",
+        "src/vulkan/wsi/wsi_common.c: ensure non-zero allocationSize in wsi_create_buffer_blit_context",
+    )
 
     # =========================================================================
     # 11. VK_EXT_image_sliced_view_of_3d (4e18490c) + tu_image.cc WDDM guards
@@ -3545,6 +3589,32 @@ def main() -> None:
         "{\n"
         "   struct zink_screen *screen = zink_screen(ctx->base.screen);\n",
         "src/gallium/drivers/zink/zink_descriptors.c: heap-allocate 86 KiB descriptor arrays in zink_descriptor_program_init",
+    )
+    replace_once(
+        root / "src/gallium/drivers/zink/zink_kopper.c",
+        "      } else {\n"
+        "         cswap->scci.imageExtent.width = cdt->caps.currentExtent.width;\n"
+        "         cswap->scci.imageExtent.height = cdt->caps.currentExtent.height;\n"
+        "      }\n"
+        "      break;\n",
+        "      } else {\n"
+        "         cswap->scci.imageExtent.width = cdt->caps.currentExtent.width;\n"
+        "         cswap->scci.imageExtent.height = cdt->caps.currentExtent.height;\n"
+        "      }\n"
+        "      if (cdt->type == KOPPER_WIN32) {\n"
+        "         if (cswap->scci.imageExtent.width == 0)\n"
+        "            cswap->scci.imageExtent.width = MAX2(w, cdt->caps.minImageExtent.width);\n"
+        "         if (cswap->scci.imageExtent.height == 0)\n"
+        "            cswap->scci.imageExtent.height = MAX2(h, cdt->caps.minImageExtent.height);\n"
+        "         cswap->scci.imageExtent.width = CLAMP(cswap->scci.imageExtent.width,\n"
+        "                                               cdt->caps.minImageExtent.width,\n"
+        "                                               cdt->caps.maxImageExtent.width);\n"
+        "         cswap->scci.imageExtent.height = CLAMP(cswap->scci.imageExtent.height,\n"
+        "                                                cdt->caps.minImageExtent.height,\n"
+        "                                                cdt->caps.maxImageExtent.height);\n"
+        "      }\n"
+        "      break;\n",
+        "src/gallium/drivers/zink/zink_kopper.c: clamp 0x0 Win32 swapchain extent to valid non-zero bounds",
     )
 
     # 6f. ARM64EC (llvm-mingw -marm64x) Vulkan entrypoint tables:
