@@ -3005,6 +3005,21 @@ def main() -> None:
         "#endif\n",
         "src/freedreno/vulkan/tu_buffer.cc: advertise OPAQUE_WIN32_KMT external buffer support",
     )
+    replace_once(
+        root / "src/freedreno/vulkan/tu_buffer.cc",
+        "      TU_RMV(buffer_bind, dev, buffer);\n\n"
+        "      vk_address_binding_report(&instance->vk, &buffer->vk.base,\n"
+        "                                buffer->bo->iova, buffer->bo->size,\n"
+        "                                VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);\n",
+        "      TU_RMV(buffer_bind, dev, buffer);\n\n"
+        "      /* A null memory handle leaves the buffer without a BO to report. */\n"
+        "      if (buffer->bo) {\n"
+        "         vk_address_binding_report(&instance->vk, &buffer->vk.base,\n"
+        "                                   buffer->bo->iova, buffer->bo->size,\n"
+        "                                   VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);\n"
+        "      }\n",
+        "src/freedreno/vulkan/tu_buffer.cc: skip the bind address report when there is no BO",
+    )
 
     # =========================================================================
     # 11. VK_EXT_image_sliced_view_of_3d (4e18490c) + tu_image.cc WDDM guards
