@@ -109,7 +109,7 @@ index 3a243b6..5f540e9 100644
  #ifdef HAVE_VALGRIND
  #include <memcheck.h>
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
-index f18294c..f0f67dd 100644
+index f18294c..98d7359 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
 +++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
 @@ -35,6 +35,28 @@ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
@@ -184,32 +184,46 @@ index f18294c..f0f67dd 100644
  
     pthread_mutex_lock(&flush_mtx);
     assert(fd_fence_before(pipe->last_submit_fence, fd_submit->base.fence));
-@@ -347,6 +385,20 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+@@ -347,6 +385,21 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
        flush_deferred_submits(dev);
     }
  
-+#ifdef FD_WDDM
-+   /* Include the unfinalized primary and its command BOs. Overcounting
-+    * duplicates is conservative and only causes an earlier flush. */
++   /* Under submit_lock the tail owns the totals for this batch. Reserve
++    * space for the unfinalized primary's command BOs before sharing a fence.
++    */
++   struct fd_submit_sp *current = to_fd_submit_sp(submit);
++   struct fd_submit_sp *tail = NULL;
 +   if (!list_is_empty(&dev->deferred_submits)) {
++      tail = to_fd_submit_sp(last_submit(&dev->deferred_submits));
 +      unsigned cmds = fd_ringbuffer_cmd_count(submit->primary);
-+      unsigned bos = to_fd_submit_sp(submit)->nr_bos + cmds;
-+      foreach_submit (pending, &dev->deferred_submits) {
-+         cmds += to_fd_ringbuffer_sp(pending->primary)->u.nr_cmds;
-+         bos += to_fd_submit_sp(pending)->nr_bos;
-+      }
-+      if (cmds > FD_WDDM_MAX_CMDS || bos > FD_WDDM_MAX_BOS)
++      if (tail->batch_cmds + cmds > FD_WDDM_MAX_CMDS ||
++          tail->batch_bos + current->nr_bos + cmds > FD_WDDM_MAX_BOS) {
 +         flush_deferred_submits(dev);
++         tail = NULL;
++      }
 +   }
-+#endif
++
     list_addtail(&fd_submit_ref(submit)->node, &dev->deferred_submits);
  
     if (!dev->deferred_submits_fence)
+@@ -359,6 +412,12 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+       out_fence->use_fence_fd = true;
+
+    bool has_shared = fd_submit_sp_flush_prep(submit, in_fence_fd, out_fence);
++   /* cmd_count() includes an open command for growable rings. After prep
++    * only the finalized array length is exact, including immediate flushes.
++    */
++   current->batch_cmds = (tail ? tail->batch_cmds : 0) +
++                         to_fd_ringbuffer_sp(submit->primary)->u.nr_cmds;
++   current->batch_bos = (tail ? tail->batch_bos : 0) + current->nr_bos;
+
+    /* Having an in fence means it is explicit sync*/
+    if ((in_fence_fd != -1) && !dev->disable_explicit_sync_heuristic)
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.h b/src/freedreno/drm/freedreno_ringbuffer_sp.h
-index 27d1873..9d611cb 100644
+index 27d1873..373e926 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.h
 +++ b/src/freedreno/drm/freedreno_ringbuffer_sp.h
-@@ -25,19 +25,26 @@
+@@ -25,19 +25,28 @@
   * (but still builds a bos table)
   */
  
@@ -226,6 +240,8 @@ index 27d1873..9d611cb 100644
 +   struct fd_bo **bos;
 +   unsigned nr_bos, max_bos;
 +   int build_error;
++   /* Finalized command count and conservative BO count through this submit. */
++   unsigned batch_cmds, batch_bos;
  
     /* Keep a separate table of sub-alloc BOs.. the backing objects are
      * tracked in the main bos table (because this is what the kernel
@@ -254,7 +270,7 @@ index 944ce83..3494d02 100644
    'virtio/virtio_bo.c',
    'virtio/virtio_device.c',
 diff --git a/src/freedreno/drm/msm/msm_ringbuffer_sp.c b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
-index d2608a1..1abec62 100644
+index d2608a1..6f758f7 100644
 --- a/src/freedreno/drm/msm/msm_ringbuffer_sp.c
 +++ b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
 @@ -16,6 +16,14 @@
@@ -272,29 +288,66 @@ index d2608a1..1abec62 100644
  static int
  flush_submit_list(struct list_head *submit_list)
  {
-@@ -37,10 +45,19 @@ flush_submit_list(struct list_head *submit_list)
-     */
-    foreach_submit (submit, submit_list) {
-       assert(submit->pipe == &msm_pipe->base);
+@@ -28,19 +36,26 @@ flush_submit_list(struct list_head *submit_list)
+    };
+    int ret;
+
+-   unsigned nr_cmds = 0;
++   const unsigned nr_cmds = fd_submit->batch_cmds;
++   struct drm_msm_gem_submit_cmd inline_cmds[16];
++   struct drm_msm_gem_submit_bo inline_bos[64];
++   _Static_assert(sizeof(inline_cmds) + sizeof(inline_bos) < 2048, "submit stack budget");
++   struct drm_msm_gem_submit_cmd *cmds = inline_cmds;
++   struct drm_msm_gem_submit_bo *submit_bos = inline_bos;
+
+    MESA_TRACE_FUNC();
+
+-   /* Determine the number of extra cmds's from deferred submits that
+-    * we will be merging in:
+-    */
+-   foreach_submit (submit, submit_list) {
+-      assert(submit->pipe == &msm_pipe->base);
 -      nr_cmds += to_fd_ringbuffer_sp(submit->primary)->u.nr_cmds;
-+      if (to_fd_submit_sp(submit)->build_error)
-+         return to_fd_submit_sp(submit)->build_error;
-+      unsigned n = to_fd_ringbuffer_sp(submit->primary)->u.nr_cmds;
-+      if (n > FD_WDDM_MAX_CMDS - nr_cmds)
-+         return -E2BIG;
-+      nr_cmds += n;
++   if (!nr_cmds || nr_cmds > FD_WDDM_MAX_CMDS) {
++      ret = nr_cmds ? -E2BIG : -EINVAL;
++      goto out;
++   }
++   if (nr_cmds > ARRAY_SIZE(inline_cmds)) {
++      cmds = malloc(nr_cmds * sizeof(*cmds));
++      if (!cmds) {
++         ret = -ENOMEM;
++         goto out;
++      }
     }
- 
+-
 -   struct drm_msm_gem_submit_cmd cmds[nr_cmds];
-+   if (!nr_cmds)
-+      return -EINVAL;
-+   struct drm_msm_gem_submit_cmd *cmds = calloc(nr_cmds, sizeof(*cmds));
-+   if (!cmds)
-+      return -ENOMEM;
  
     unsigned cmd_idx = 0;
  
-@@ -100,20 +117,15 @@ flush_submit_list(struct list_head *submit_list)
+@@ -50,6 +65,14 @@ flush_submit_list(struct list_head *submit_list)
+    foreach_submit_safe (submit, submit_list) {
+       struct fd_ringbuffer_sp *deferred_primary =
+          to_fd_ringbuffer_sp(submit->primary);
++      assert(submit->pipe == &msm_pipe->base);
++      ret = to_fd_submit_sp(submit)->build_error;
++      if (ret)
++         goto out;
++      if (deferred_primary->u.nr_cmds > nr_cmds - cmd_idx) {
++         ret = -E2BIG;
++         goto out;
++      }
+
+       for (unsigned i = 0; i < deferred_primary->u.nr_cmds; i++) {
+          struct fd_bo *ring_bo = deferred_primary->u.cmds[i].ring_bo;
+@@ -59,6 +82,7 @@ flush_submit_list(struct list_head *submit_list)
+          cmds[cmd_idx].size = deferred_primary->u.cmds[i].size;
+          cmds[cmd_idx].pad = 0;
+          cmds[cmd_idx].nr_relocs = 0;
++         cmds[cmd_idx].relocs = 0;
+
+          cmd_idx++;
+       }
+@@ -100,20 +124,16 @@ flush_submit_list(struct list_head *submit_list)
        req.flags |= MSM_SUBMIT_FENCE_FD_OUT;
     }
  
@@ -312,26 +365,29 @@ index d2608a1..1abec62 100644
 -      submit_bos = _submit_bos;
 -   } else {
 -      submit_bos = malloc(fd_submit->nr_bos * sizeof(submit_bos[0]));
-+   if (fd_submit->build_error || fd_submit->nr_bos > FD_WDDM_MAX_BOS) {
-+      free(cmds);
-+      return fd_submit->build_error ? fd_submit->build_error : -E2BIG;
++   if (cmd_idx != nr_cmds || fd_submit->build_error || fd_submit->nr_bos > FD_WDDM_MAX_BOS) {
++      ret = fd_submit->build_error ? fd_submit->build_error : -E2BIG;
++      goto out;
 +   }
-+   struct drm_msm_gem_submit_bo *submit_bos =
-+      calloc(fd_submit->nr_bos, sizeof(*submit_bos));
-+   if (!submit_bos) {
-+      free(cmds);
-+      return -ENOMEM;
++   if (fd_submit->nr_bos > ARRAY_SIZE(inline_bos)) {
++      submit_bos = malloc(fd_submit->nr_bos * sizeof(*submit_bos));
++      if (!submit_bos) {
++         ret = -ENOMEM;
++         goto out;
++      }
     }
  
     for (unsigned i = 0; i < fd_submit->nr_bos; i++) {
-@@ -141,8 +153,8 @@ flush_submit_list(struct list_head *submit_list)
+@@ -141,8 +161,11 @@ flush_submit_list(struct list_head *submit_list)
  
     msm_dump_rd(pipe, &req);
  
 -   if (!bos_on_stack)
--      free(submit_bos);
-+   free(submit_bos);
-+   free(cmds);
++out:
++   if (submit_bos && submit_bos != inline_bos)
+       free(submit_bos);
++   if (cmds && cmds != inline_cmds)
++      free(cmds);
  
     if (fd_submit->in_fence_fd != -1)
        close(fd_submit->in_fence_fd);
@@ -848,25 +904,25 @@ index bf1b3dd..ce7e6a2 100644
     pscreen->get_device_uuid = fd_screen_get_device_uuid;
     pscreen->get_driver_uuid = fd_screen_get_driver_uuid;
 diff --git a/src/gallium/frontends/wgl/stw_ext_swapinterval.c b/src/gallium/frontends/wgl/stw_ext_swapinterval.c
-index 764ca52..af15efa 100644
+index 53c8f94..10513d3 100644
 --- a/src/gallium/frontends/wgl/stw_ext_swapinterval.c
 +++ b/src/gallium/frontends/wgl/stw_ext_swapinterval.c
-@@ -59,6 +59,10 @@ wglSwapIntervalEXT(int interval)
-    if (!os_get_option("WGL_SWAP_INTERVAL")) {
-       int eff = (stw_dev->zink && interval > 1) ? 1 : interval;
-       struct stw_framebuffer *fb = ctx->current_framebuffer;
+@@ -86,6 +86,10 @@ wglSwapIntervalEXT(int interval)
+          }
+          return TRUE;
+       }
++#endif
 +#ifdef GALLIUM_FREEDRENO
 +      if (fb->winsys_framebuffer && eff > 4)
 +         eff = 4;
-+#endif
+ #endif
        fb->swap_interval = eff;
- #ifdef GALLIUM_ZINK
-       if (stw_dev->zink && fb->drawable && ctx->st && ctx->st->pipe) {
+    }
 diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
-index a4109e2..4de6d5c 100644
+index e6c485f..49e2f93 100644
 --- a/src/gallium/frontends/wgl/stw_framebuffer.c
 +++ b/src/gallium/frontends/wgl/stw_framebuffer.c
-@@ -322,7 +322,8 @@ stw_framebuffer_create(HDC hdc, HWND hWnd, const struct stw_pixelformat_info *pf
+@@ -324,7 +324,8 @@ stw_framebuffer_create(HDC hdc, HWND hWnd, const struct stw_pixelformat_info *pf
     fb->hWnd = hWnd;
     fb->hDC = hdc;
  
@@ -876,7 +932,7 @@ index a4109e2..4de6d5c 100644
        fb->winsys_framebuffer =
           stw_dev->stw_winsys->create_framebuffer(stw_dev->screen, hWnd, pfi->iPixelFormat);
  
-@@ -347,6 +348,8 @@ stw_framebuffer_create(HDC hdc, HWND hWnd, const struct stw_pixelformat_info *pf
+@@ -349,6 +350,8 @@ stw_framebuffer_create(HDC hdc, HWND hWnd, const struct stw_pixelformat_info *pf
     fb->pfi = pfi;
     fb->drawable = stw_st_create_framebuffer( fb, fscreen );
     if (!fb->drawable) {
@@ -885,7 +941,7 @@ index a4109e2..4de6d5c 100644
        FREE( fb );
        return NULL;
     }
-@@ -743,6 +746,13 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+@@ -751,6 +754,13 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
        return true;
     }
  
@@ -899,7 +955,7 @@ index a4109e2..4de6d5c 100644
     if (ctx) {
        if (ctx->hud) {
           /* Display the HUD */
-@@ -754,6 +764,10 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+@@ -762,6 +772,10 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
        }
  
        if (ctx->current_framebuffer == fb) {
@@ -925,7 +981,7 @@ index f7fd58e..cd16ee0 100644
     PFD_SUPPORT_GDI,
     PFD_DOUBLEBUFFER | PFD_SWAP_EXCHANGE | PFD_SUPPORT_GDI,
 diff --git a/src/gallium/frontends/wgl/stw_st.c b/src/gallium/frontends/wgl/stw_st.c
-index 07e4d68..3d3cf7c 100644
+index 2bf5c76..b7abc45 100644
 --- a/src/gallium/frontends/wgl/stw_st.c
 +++ b/src/gallium/frontends/wgl/stw_st.c
 @@ -57,6 +57,9 @@ struct stw_st_framebuffer {
@@ -956,7 +1012,7 @@ index 07e4d68..3d3cf7c 100644
     /* d3d12 can't draw to its front buffer, and a zink swapchain may have no image for it
      * while the back holds one, so once the front is used, draw both offscreen
      */
-@@ -208,6 +222,13 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+@@ -209,6 +223,13 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
           templ.nr_samples = templ.nr_storage_samples = 1;
           templ.format = stwfb->stvis.color_format;
           stwfb->fb->winsys_framebuffer->resize(stwfb->fb->winsys_framebuffer, st->pipe, &templ);
@@ -970,7 +1026,7 @@ index 07e4d68..3d3cf7c 100644
        }
     }
  
-@@ -261,7 +282,8 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+@@ -262,7 +283,8 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
        if (format != PIPE_FORMAT_NONE) {
           templ.format = format;
  
@@ -980,7 +1036,7 @@ index 07e4d68..3d3cf7c 100644
              templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
              templ.nr_samples = templ.nr_storage_samples =
                 MAX2(stwfb->stvis.samples, 1);
-@@ -293,6 +315,16 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+@@ -298,6 +320,16 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
                                                               &templ,
                                                               data);
           } else {
@@ -997,7 +1053,7 @@ index 07e4d68..3d3cf7c 100644
  #endif
              if (stwfb->fb->winsys_framebuffer)
                 stwfb->textures[i] = stwfb->fb->winsys_framebuffer->get_resource(
-@@ -341,6 +373,12 @@ stw_st_framebuffer_validate(struct st_context *st,
+@@ -346,6 +378,12 @@ stw_st_framebuffer_validate(struct st_context *st,
  
     stw_framebuffer_lock(stwfb->fb);
  
@@ -1010,7 +1066,7 @@ index 07e4d68..3d3cf7c 100644
     if (stwfb->fb->must_resize || (statt_mask & ST_ATTACHMENT_FRONT_LEFT_MASK) ||
         (statt_mask & ~stwfb->texture_mask)) {
        stw_st_framebuffer_validate_locked(st, &stwfb->base,
-@@ -348,6 +386,15 @@ stw_st_framebuffer_validate(struct st_context *st,
+@@ -353,6 +391,15 @@ stw_st_framebuffer_validate(struct st_context *st,
        stwfb->fb->must_resize = false;
     }
  
@@ -1026,7 +1082,7 @@ index 07e4d68..3d3cf7c 100644
     struct pipe_resource **textures =
        stw_st_offscreen(stwfb) ? stwfb->msaa_textures
                                : stwfb->textures;
-@@ -396,6 +443,26 @@ notify_before_flush_cb(void* _args)
+@@ -401,6 +448,26 @@ notify_before_flush_cb(void* _args)
        pipe->flush_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT]);
  }
  
@@ -1053,7 +1109,7 @@ index 07e4d68..3d3cf7c 100644
  void
  stw_st_flush(struct st_context *st,
               struct pipe_frontend_drawable *drawable,
-@@ -408,6 +475,19 @@ stw_st_flush(struct st_context *st,
+@@ -413,6 +480,19 @@ stw_st_flush(struct st_context *st,
  
     _mesa_glthread_finish(st->ctx);
  
@@ -1073,7 +1129,7 @@ index 07e4d68..3d3cf7c 100644
     args.st = st;
     args.stwfb = stwfb;
     args.flags = flags;
-@@ -545,6 +625,11 @@ stw_st_destroy_framebuffer_locked(struct pipe_frontend_drawable *drawable)
+@@ -550,6 +630,11 @@ stw_st_destroy_framebuffer_locked(struct pipe_frontend_drawable *drawable)
        pipe_resource_reference(&stwfb->textures[i], NULL);
     }
  
@@ -1085,7 +1141,7 @@ index 07e4d68..3d3cf7c 100644
     /* Notify the st manager that the framebuffer interface is no
      * longer valid.
      */
-@@ -566,6 +651,29 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
+@@ -571,6 +656,29 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
     struct pipe_resource *ptex;
     unsigned mask;
  
