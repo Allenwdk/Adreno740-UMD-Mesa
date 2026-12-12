@@ -664,7 +664,12 @@ def main() -> None:
         "                              bool mkdir)\n"
         "{\n"
         "   (void)driver_id; (void)cache_dir_name_custom; (void)cache_type;\n"
-        "   const char *leaf = (gpu_name && strcmp(gpu_name, \"zink\") == 0) ? \"opengl\" : \"vulkan\";\n"
+        "   const char *leaf = \"vulkan\";\n"
+        "   if (gpu_name && strcmp(gpu_name, \"zink\") == 0)\n"
+        "      leaf = \"opengl\";\n"
+        "   else if (gpu_name && (strcmp(gpu_name, \"FD740\") == 0 ||\n"
+        "                         strcmp(gpu_name, \"freedreno\") == 0))\n"
+        "      leaf = \"freedreno\";\n"
         "   char base[MAX_PATH];\n"
         "   const char *env = os_get_option(\"MESA_SHADER_CACHE_DIR\");\n"
         "   if (!env || !env[0]) env = os_get_option(\"MESA_GLSL_CACHE_DIR\");\n"
@@ -1234,6 +1239,139 @@ def main() -> None:
         "src/freedreno/vulkan/tu_wsi.cc: disable DRM modifiers in Win32 WSI",
     )
 
+    # A throttle fence is reused. Its handle alone cannot identify a submit.
+    # Win32 hands off each image under async_lock, then returns it under
+    # acquire_mutex. Only the owner may access its current generation.
+    wsi_common = root / "src/vulkan/wsi/wsi_common.c"
+    replace_once(
+        root / "src/vulkan/wsi/wsi_common_private.h",
+        "   bool acquired;\n   uint64_t present_serial;\n",
+        """   bool acquired;
+   uint64_t present_serial;
+#ifdef FD_WDDM
+   VkFence wddm_materialized;
+   uint64_t wddm_serial;
+   bool wddm_complete;
+#endif
+""",
+        "WSI: tag materialized throttle fences with their per-image present serial",
+    )
+    replace_once(
+        wsi_common,
+        "/* You can treat this like vkQueueSubmit2() except that it doesn't obey the\n",
+        """static bool
+wsi_can_copy_payloads(const struct wsi_device *wsi, const struct vk_queue *queue,
+                      const VkSubmitInfo2 *info)
+{
+   return !wsi->disable_unordered_submits &&
+          info->commandBufferInfoCount == 0 &&
+          queue->base.device->copy_sync_payloads != NULL;
+}
+
+/* You can treat this like vkQueueSubmit2() except that it doesn't obey the
+""",
+        "WSI: share the exact unordered payload-copy predicate",
+    )
+    replace_once(
+        wsi_common,
+        """   if (!wsi->disable_unordered_submits &&
+       info->commandBufferInfoCount == 0 &&
+       queue->base.device->copy_sync_payloads != NULL) {
+""",
+        "   if (wsi_can_copy_payloads(wsi, queue, info)) {\n",
+        "WSI: use the shared predicate in wsi_queue_submit2_unordered",
+    )
+    replace_once(
+        wsi_common,
+        "   /* First, do the throttle waits, creating the throttle fences if needed */\n",
+        """#ifdef FD_WDDM
+   bool wddm_payload_ready = false;
+#endif
+   /* First, do the throttle waits, creating the throttle fences if needed */
+""",
+        "WSI: start every present without a materialization guarantee",
+    )
+    replace_once(
+        wsi_common,
+        "      if (swapchain->fences[image_index] == VK_NULL_HANDLE) {\n",
+        """#ifdef FD_WDDM
+      struct wsi_image *image = swapchain->get_wsi_image(swapchain, image_index);
+      VK_FROM_HANDLE(vk_fence, throttle, swapchain->fences[image_index]);
+      const bool completed = throttle && image->wddm_complete &&
+         image->wddm_materialized == swapchain->fences[image_index] &&
+         image->wddm_serial == image->present_serial &&
+         !throttle->temporary && !throttle->permanent.flags;
+      /* Consume the proof even on wait/reset failure. */
+      image->wddm_materialized = VK_NULL_HANDLE;
+      image->wddm_complete = false;
+#endif
+      if (swapchain->fences[image_index] == VK_NULL_HANDLE) {
+""",
+        "WSI: invalidate the previous throttle generation before create/reset",
+    )
+    replace_once(
+        wsi_common,
+        """         results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+                                         1, &swapchain->fences[image_index],
+                                         true, ~0ull);
+""",
+        """#ifdef FD_WDDM
+         /* Keep vk_common_WaitForFences' device-loss check and always reset. */
+         if (completed)
+            results[i] = vk_device_check_status(dev);
+         else
+#endif
+            results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+                                            1, &swapchain->fences[image_index],
+                                            true, ~0ull);
+""",
+        "WSI: reuse only a successful async COMPLETE for this throttle generation",
+    )
+    replace_once(
+        wsi_common,
+        "      VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,\n",
+        """#ifdef FD_WDDM
+      /* Inspect imports before vk_device_copy_semaphore_payloads consumes
+       * temporary payloads. Only track a direct signal or one private binary
+       * transfer to the sole internal fence. Queue submits need their own wait.
+       */
+      if (!wsi->sw && pPresentInfo->swapchainCount == 1 && results[0] == VK_SUCCESS &&
+          fence_count == 1 && !signal_semaphore_count &&
+          submit_info.waitSemaphoreInfoCount <= 1 &&
+          wsi_can_copy_payloads(wsi, queue, &submit_info)) {
+         wddm_payload_ready = true;
+         if (submit_info.waitSemaphoreInfoCount) {
+            VK_FROM_HANDLE(vk_semaphore, sem, semaphore_wait_infos[0].semaphore);
+            wddm_payload_ready = sem->type == VK_SEMAPHORE_TYPE_BINARY &&
+                                 !sem->temporary && !sem->permanent.flags;
+         }
+      }
+#endif
+      VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,
+""",
+        "WSI: exclude GPU work, imported waits, additional signals and present fences",
+    )
+    replace_once(
+        wsi_common,
+        "      image->present_serial = ++swapchain->present_serial;\n",
+        """      image->present_serial = ++swapchain->present_serial;
+#ifdef FD_WDDM
+      /* Reached only after successful payload copy, including WAIT_PENDING
+       * on the source and a synchronous transfer to this exact fence.
+       */
+      if (wddm_payload_ready && swapchain->blit.type == WSI_SWAPCHAIN_NO_BLIT &&
+          swapchain->present_mode != VK_PRESENT_MODE_FIFO_KHR) {
+         VK_FROM_HANDLE(vk_fence, throttle, swapchain->fences[image_index]);
+         if (!throttle->temporary && !throttle->permanent.flags) {
+            image->wddm_materialized = swapchain->fences[image_index];
+            image->wddm_serial = image->present_serial;
+         }
+      }
+#endif
+""",
+        "WSI: publish the direct payload only after successful submission",
+    )
+
     wsi_win32 = root / "src/vulkan/wsi/wsi_common_win32.cpp"
     replace_once(
         wsi_win32,
@@ -1247,6 +1385,7 @@ def main() -> None:
         "#include \"vk_device.h\"\n"
         "#include \"vk_fence.h\"\n"
         "#include \"vk_sync.h\"\n"
+        "#define A740_WSI_SHELL_MAX_BUFFERS 16u\n"
         "#endif\n",
         "src/vulkan/wsi/wsi_common_win32.cpp: include <d3d11.h> and vk_sync headers for zero-copy WSI shell",
     )
@@ -1263,6 +1402,7 @@ def main() -> None:
         "      uint32_t gem_bo;\n"
         "      bool presented;\n"
         "      HANDLE idle_event;\n"
+        "      bool idle_pending;\n"
         "   } wddm;\n"
         "#endif\n",
         "src/vulkan/wsi/wsi_common_win32.cpp: track direct Turnip scanout BO per swapchain image",
@@ -1287,7 +1427,7 @@ def main() -> None:
         "      uint32_t scanout_size;\n"
         "      uint32_t scanout_off;\n"
         "      uint32_t created_images;\n"
-        "      uint32_t gem_bos[16];\n"
+        "      uint32_t gem_bos[A740_WSI_SHELL_MAX_BUFFERS];\n"
         "      bool active;\n"
         "      CRITICAL_SECTION async_lock;\n"
         "      CONDITION_VARIABLE async_cv_work;\n"
@@ -1312,13 +1452,13 @@ def main() -> None:
         "   } else {\n"
         "#ifdef FD_WDDM\n"
         "      caps->surfaceCapabilities.minImageCount = wsi_device->sw ? 1 : 3;\n"
+        "      caps->surfaceCapabilities.maxImageCount = wsi_device->sw ? 0 : A740_WSI_SHELL_MAX_BUFFERS;\n"
         "#else\n"
         "      caps->surfaceCapabilities.minImageCount = 1;\n"
-        "#endif\n"
-        "      /* Software callbacke, there is no real maximum */\n"
         "      caps->surfaceCapabilities.maxImageCount = 0;\n"
+        "#endif\n"
         "   }\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: expose minImageCount=3 on FD_WDDM for direct flip multi-buffering",
+        "src/vulkan/wsi/wsi_common_win32.cpp: advertise the WDDM shell's 3 to 16 images",
     )
     replace_once(
         wsi_win32,
@@ -1351,8 +1491,7 @@ def main() -> None:
         "#ifdef FD_WDDM\n"
         "/* Must stay binary-identical to A740WsiShellHook in Adreno740-D3D11-DXVK/a740_d11_abi.h */\n"
         "#define A740_WSI_SHELL_MAGIC       0xA7405753u\n"
-        "#define A740_WSI_SHELL_VERSION     1u\n"
-        "#define A740_WSI_SHELL_MAX_BUFFERS 16u\n\n"
+        "#define A740_WSI_SHELL_VERSION     1u\n\n"
         "struct a740_wsi_shell_hook {\n"
         "   uint32_t magic;\n"
         "   uint32_t version;\n"
@@ -1459,18 +1598,20 @@ def main() -> None:
         "   if (!wddm.presented || !wddm.gem_bo)\n"
         "      return VK_SUCCESS;\n"
         "\n"
-        "   if (!wddm.idle_event && timeout == UINT64_MAX) {\n"
+        "   if (!wddm.idle_pending && timeout == UINT64_MAX) {\n"
         "      fd_wddm_wait_scanout_idle(-1, wddm.gem_bo, 25u);\n"
         "   } else {\n"
-        "      if (!wddm.idle_event) {\n"
-        "         wddm.idle_event = CreateEventW(NULL, TRUE, FALSE, NULL);\n"
-        "         if (!wddm.idle_event)\n"
-        "            return VK_ERROR_OUT_OF_HOST_MEMORY;\n"
-        "         if (!TrySubmitThreadpoolCallback(wsi_win32_wait_idle_cb, image, NULL)) {\n"
-        "            CloseHandle(wddm.idle_event);\n"
-        "            wddm.idle_event = NULL;\n"
-        "            return VK_ERROR_OUT_OF_HOST_MEMORY;\n"
+        "      if (!wddm.idle_pending) {\n"
+        "         if (!wddm.idle_event) {\n"
+        "            wddm.idle_event = CreateEventW(NULL, TRUE, FALSE, NULL);\n"
+        "            if (!wddm.idle_event)\n"
+        "               return VK_ERROR_OUT_OF_HOST_MEMORY;\n"
+        "         } else if (!ResetEvent(wddm.idle_event)) {\n"
+        "            return VK_ERROR_DEVICE_LOST;\n"
         "         }\n"
+        "         if (!TrySubmitThreadpoolCallback(wsi_win32_wait_idle_cb, image, NULL))\n"
+        "            return VK_ERROR_OUT_OF_HOST_MEMORY;\n"
+        "         wddm.idle_pending = true;\n"
         "      }\n"
         "\n"
         "      uint64_t elapsed = os_time_get_nano() - start;\n"
@@ -1482,8 +1623,7 @@ def main() -> None:
         "         return timeout ? VK_TIMEOUT : VK_NOT_READY;\n"
         "      if (result != WAIT_OBJECT_0)\n"
         "         return VK_ERROR_DEVICE_LOST;\n"
-        "      CloseHandle(wddm.idle_event);\n"
-        "      wddm.idle_event = NULL;\n"
+        "      wddm.idle_pending = false;\n"
         "   }\n"
         "   wddm.presented = false;\n"
         "   return VK_SUCCESS;\n"
@@ -1515,6 +1655,12 @@ def main() -> None:
         "            wsi_win32_set_image_idle(chain, image);\n"
         "            return VK_ERROR_OUT_OF_DATE_KHR;\n"
         "         }\n"
+        "         /* Publish before returning the image under acquire_mutex. */\n"
+        "         if (chain->d3d11.async_init && wait_flags == VK_SYNC_WAIT_COMPLETE &&\n"
+        "             image->base.wddm_materialized == chain->base.fences[image_index] &&\n"
+        "             image->base.wddm_serial == image->base.present_serial &&\n"
+        "             !fence->temporary && !fence->permanent.flags)\n"
+        "            image->base.wddm_complete = true;\n"
         "      }\n"
         "   }\n"
         "   HWND fg = GetForegroundWindow();\n"
@@ -1975,7 +2121,8 @@ def main() -> None:
         "   if (image->dxgi.swapchain_res)\n",
         "#ifdef FD_WDDM\n"
         "   if (image->wddm.idle_event) {\n"
-        "      WaitForSingleObject(image->wddm.idle_event, INFINITE);\n"
+        "      if (image->wddm.idle_pending)\n"
+        "         WaitForSingleObject(image->wddm.idle_event, INFINITE);\n"
         "      CloseHandle(image->wddm.idle_event);\n"
         "      image->wddm.idle_event = NULL;\n"
         "   }\n"
@@ -2136,9 +2283,16 @@ def main() -> None:
         "            VK_FROM_HANDLE(vk_fence, fence, chain->base.fences[image_index]);\n"
         "            struct vk_device *vk_dev = vk_device_from_handle(chain->base.device);\n"
         "            if (fence && vk_dev) {\n"
-        "               VkResult pw = vk_sync_wait(vk_dev, vk_fence_get_active_sync(fence), 0,\n"
-        "                                          VK_SYNC_WAIT_PENDING,\n"
-        "                                          os_time_get_absolute_timeout(500000000ULL));\n"
+        "               const bool ready = !fence->temporary && !fence->permanent.flags &&\n"
+        "                  image->base.wddm_materialized == chain->base.fences[image_index] &&\n"
+        "                  image->base.wddm_serial == image->base.present_serial;\n"
+        "               VkResult pw = VK_SUCCESS;\n"
+        "               if (!ready)\n"
+        "                  pw = vk_sync_wait(vk_dev, vk_fence_get_active_sync(fence), 0,\n"
+        "                                    VK_SYNC_WAIT_PENDING,\n"
+        "                                    os_time_get_absolute_timeout(500000000ULL));\n"
+        "               else if (vk_device_is_lost(vk_dev))\n"
+        "                  pw = VK_ERROR_DEVICE_LOST;\n"
         "               if (pw != VK_SUCCESS) {\n"
         "                  VkResult err = (pw == VK_ERROR_DEVICE_LOST)\n"
         "                     ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR;\n"
@@ -2577,6 +2731,44 @@ def main() -> None:
     #     - GEM flink import + scoped zombie_vmas purge (zero vma_mutex deadlock!)
     #     - Fix sync_types[1] when native DRM_CAP_SYNCOBJ_TIMELINE is supported
     tu_msm_cc = root / "src/freedreno/vulkan/tu_knl_drm_msm.cc"
+    replace_once(
+        tu_msm_cc,
+        "   /* Allocate without wait timeline semaphores */\n",
+        """   /* Include the extra graphics/sparse synchronization slots. */
+   alignas(8) struct drm_msm_syncobj inline_in[8] = {}, inline_out[8] = {};
+   static_assert(sizeof(inline_in) + sizeof(inline_out) < 2048, "syncobj stack budget");
+   const uint64_t nr_in = (uint64_t)wait_count + extra_wait_count;
+   const uint64_t nr_out = (uint64_t)signal_count + extra_signal_count;
+   if (nr_in > UINT32_MAX || nr_out > UINT32_MAX ||
+       nr_in > SIZE_MAX / sizeof(*in_syncobjs) ||
+       nr_out > SIZE_MAX / sizeof(*out_syncobjs))
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+""",
+        "Turnip msm_queue_submit: bounded inline syncobjs and checked allocation sizes",
+    )
+    for side, count in (("in", "wait"), ("out", "signal")):
+        replace_once(
+            tu_msm_cc,
+            f"""   {side}_syncobjs = static_cast<struct drm_msm_syncobj *>(vk_zalloc(
+      &queue->device->vk.alloc,
+      ({count}_count + extra_{count}_count) * sizeof(*{side}_syncobjs), 8,
+      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+""",
+            f"""   {side}_syncobjs = nr_{side} <= ARRAY_SIZE(inline_{side}) ? inline_{side} :
+      static_cast<struct drm_msm_syncobj *>(vk_zalloc(
+         &queue->device->vk.alloc, (size_t)nr_{side} * sizeof(*{side}_syncobjs), 8,
+         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+""",
+            f"Turnip msm_queue_submit: inline {side} syncobjs with Vulkan allocator fallback",
+        )
+        replace_once(
+            tu_msm_cc,
+            f"   vk_free(&queue->device->vk.alloc, {side}_syncobjs);\n",
+            f"   if ({side}_syncobjs != inline_{side})\n"
+            f"      vk_free(&queue->device->vk.alloc, {side}_syncobjs);\n",
+            f"Turnip msm_queue_submit: release only heap {side} syncobjs on all exits",
+        )
     replace_once(
         tu_msm_cc,
         "#include \"tu_rmv.h\"\n",
@@ -4670,39 +4862,85 @@ def main() -> None:
         "src/gallium/drivers/zink/zink_kopper.c: honor WGL swap interval on Windows (IMMEDIATE vs FIFO) (G01)",
     )
     replace_once(
-        zink_kopper_c,
-        "void\n"
-        "zink_kopper_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval)\n"
-        "{\n"
-        "   struct zink_resource *res = zink_resource(pres);\n"
-        "   struct zink_screen *screen = zink_screen(pctx->screen);\n"
-        "   assert(res->obj->dt);\n"
-        "   struct kopper_displaytarget *cdt = res->obj->dt;\n",
-        "void\n"
-        "zink_kopper_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval)\n"
-        "{\n"
-        "   if (!pctx || !pres)\n"
-        "      return;\n"
-        "   struct zink_resource *res = zink_resource(pres);\n"
-        "   struct zink_screen *screen = zink_screen(pctx->screen);\n"
-        "   if (!res || !res->obj || !res->obj->dt)\n"
-        "      return;\n"
-        "   struct kopper_displaytarget *cdt = res->obj->dt;\n",
-        "src/gallium/drivers/zink/zink_kopper.c: guard null displaytarget in zink_kopper_set_swap_interval (G01)",
+        root / "src/gallium/drivers/zink/zink_kopper.h",
+        "void\nzink_kopper_set_swap_interval(",
+        """bool
+zink_kopper_try_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval);
+void
+zink_kopper_set_swap_interval(""",
+        "Zink: expose whether Kopper applied the requested interval",
     )
     replace_once(
         zink_kopper_c,
-        "   if (res->obj->dt_idx == UINT32_MAX) {\n"
-        "      /* only update swapchain when there is no current acquire to avoid flickering,\n"
-        "       * otherwise the update is deferred to the next present\n"
-        "       */\n"
-        "      VkResult ret = update_swapchain(screen, cdt, cdt->swapchain->scci.imageExtent.width, cdt->swapchain->scci.imageExtent.height);\n",
-        "   if (res->obj->dt_idx == UINT32_MAX && cdt->swapchain) {\n"
-        "      /* only update swapchain when there is no current acquire to avoid flickering,\n"
-        "       * otherwise the update is deferred to the next present\n"
-        "       */\n"
-        "      VkResult ret = update_swapchain(screen, cdt, cdt->swapchain->scci.imageExtent.width, cdt->swapchain->scci.imageExtent.height);\n",
-        "src/gallium/drivers/zink/zink_kopper.c: guard null swapchain before update_swapchain (G01)",
+        """void
+zink_kopper_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval)
+{
+   struct zink_resource *res = zink_resource(pres);
+   struct zink_screen *screen = zink_screen(pctx->screen);
+   assert(res->obj->dt);
+   struct kopper_displaytarget *cdt = res->obj->dt;
+   VkPresentModeKHR old_present_mode = cdt->present_mode;
+
+   zink_tc_context_unwrap(pctx);
+   zink_kopper_sync_idx(res);
+
+   zink_kopper_set_present_mode_for_interval(cdt, interval);
+
+   if (old_present_mode == cdt->present_mode)
+      return;
+   if (res->obj->dt_idx == UINT32_MAX) {
+      /* only update swapchain when there is no current acquire to avoid flickering,
+       * otherwise the update is deferred to the next present
+       */
+      VkResult ret = update_swapchain(screen, cdt, cdt->swapchain->scci.imageExtent.width, cdt->swapchain->scci.imageExtent.height);
+      if (ret != VK_SUCCESS) {
+         cdt->present_mode = old_present_mode;
+         mesa_loge("zink: failed to set swap interval!");
+      }
+   }
+}
+""",
+        """bool
+zink_kopper_try_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval)
+{
+   if (!pctx || !pres)
+      return false;
+   struct zink_resource *res = zink_resource(pres);
+   struct zink_screen *screen = zink_screen(pctx->screen);
+   if (!res || !res->obj || !res->obj->dt)
+      return false;
+   struct kopper_displaytarget *cdt = res->obj->dt;
+   VkPresentModeKHR old_present_mode = cdt->present_mode;
+
+   zink_tc_context_unwrap(pctx);
+   zink_kopper_sync_idx(res);
+
+   zink_kopper_set_present_mode_for_interval(cdt, interval);
+
+   if (old_present_mode != cdt->present_mode &&
+       res->obj->dt_idx == UINT32_MAX && cdt->swapchain) {
+      /* only update swapchain when there is no current acquire to avoid flickering,
+       * otherwise the update is deferred to the next present
+       */
+      VkResult ret = update_swapchain(screen, cdt, cdt->swapchain->scci.imageExtent.width, cdt->swapchain->scci.imageExtent.height);
+      if (ret != VK_SUCCESS) {
+         cdt->present_mode = old_present_mode;
+         mesa_loge("zink: failed to set swap interval!");
+         return false;
+      }
+   }
+   /* A deferred mode change must reach the swapchain before WGL caches it. */
+   return !cdt->is_kill && cdt->swapchain &&
+          cdt->swapchain->scci.presentMode == cdt->present_mode;
+}
+
+void
+zink_kopper_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval)
+{
+   zink_kopper_try_set_swap_interval(pctx, pres, interval);
+}
+""",
+        "Zink: preserve the void setter and report missing, deferred or failed updates to WGL",
     )
 
     stw_st_c = root / "src/gallium/frontends/wgl/stw_st.c"
@@ -4736,18 +4974,146 @@ def main() -> None:
         "src/gallium/frontends/wgl/stw_st.c: zero-init kopper_loader_info and pass initial_swap_interval (G01)",
     )
 
+    replace_once(
+        stw_st_c,
+        "   if (stwfb->texture_width != width || stwfb->texture_height != height) {\n",
+        "   if (stwfb->texture_width != width || stwfb->texture_height != height) {\n"
+        "      stwfb->fb->kopper_interval_applied = false;\n",
+        "WGL: invalidate the interval when resize discards color attachments",
+    )
+    replace_once(
+        stw_st_c,
+        "               stw_st_fill_private_loader_data(stwfb, &loader_info);\n",
+        """               /* A fresh display target starts a new interval generation.
+                * Front/back aliases and ordinary swap stamp bumps do not.
+                */
+               stwfb->fb->kopper_interval_applied = false;
+               stw_st_fill_private_loader_data(stwfb, &loader_info);
+""",
+        "WGL: invalidate cached interval on Kopper drawable creation",
+    )
+    replace_once(
+        root / "src/gallium/frontends/wgl/stw_device.c",
+        """      /* clamp the value, just in case we get garbage */
+      return CLAMP(devModes.dmDisplayFrequency, 30, 120);
+""",
+        """      /* Windows reports 0 or 1 for the hardware default. */
+      DWORD hz = devModes.dmDisplayFrequency;
+      return hz > 1 && hz <= INT32_MAX ? (int)hz : 60;
+""",
+        "WGL: preserve actual display frequency including 144 Hz",
+    )
+    replace_once(
+        root / "src/gallium/frontends/wgl/stw_framebuffer.h",
+        "   int64_t prev_swap_time;\n",
+        """   bool kopper_interval_applied;
+   int64_t swap_deadline_ns;
+   int64_t swap_period_ns;
+   HANDLE swap_timer;
+""",
+        "WGL: per-framebuffer pacing and Kopper interval state",
+    )
     stw_fb_c = root / "src/gallium/frontends/wgl/stw_framebuffer.c"
     replace_once(
         stw_fb_c,
-        "   int interval = fb->swap_interval == -1 ? stw_dev->swap_interval : fb->swap_interval;\n"
-        "   if (interval != 0 && !fb->winsys_framebuffer) {\n"
-        "      wait_swap_interval(fb, interval);\n"
-        "   }\n",
-        "   int interval = fb->swap_interval == -1 ? stw_dev->swap_interval : fb->swap_interval;\n"
-        "   if (interval != 0 && !fb->winsys_framebuffer && !stw_dev->zink) {\n"
-        "      wait_swap_interval(fb, interval);\n"
-        "   }\n",
-        "src/gallium/frontends/wgl/stw_framebuffer.c: bypass broken 1.75x software Sleep throttle for Zink (G01)",
+        "   stw_st_destroy_framebuffer_locked(fb->drawable);\n",
+        """   if (fb->swap_timer && fb->swap_timer != INVALID_HANDLE_VALUE)
+      CloseHandle(fb->swap_timer);
+   stw_st_destroy_framebuffer_locked(fb->drawable);
+""",
+        "WGL: release the software pacing timer with its framebuffer",
+    )
+    replace_once(
+        stw_fb_c,
+        """/**
+ * This is called just before issuing the buffer swap/present.
+ * We query the current time and determine if we should sleep before
+ * issuing the swap/present.
+ * This is a bit of a hack and is certainly not very accurate but it
+ * basically works.
+ * This is for the WGL_ARB_swap_interval extension.
+ */
+static void
+wait_swap_interval(struct stw_framebuffer *fb, int interval)
+{
+   /* Note: all time variables here are in units of microseconds */
+   int64_t cur_time = os_time_get_nano() / 1000;
+
+   if (fb->prev_swap_time != 0) {
+      /* Compute time since previous swap */
+      int64_t delta = cur_time - fb->prev_swap_time;
+      int64_t min_swap_period =
+         1.0e6 / stw_dev->refresh_rate * interval;
+
+      /* If time since last swap is less than wait period, wait.
+       * Note that it's possible for the delta to be negative because of
+       * rollover.  See https://bugs.freedesktop.org/show_bug.cgi?id=102241
+       */
+      if ((delta >= 0) && (delta < min_swap_period)) {
+         float fudge = 1.75f;  /* emperical fudge factor */
+         int64_t wait = (min_swap_period - delta) * fudge;
+         os_time_sleep(wait);
+      }
+   }
+
+   fb->prev_swap_time = cur_time;
+}
+""",
+        """#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* Software pacing only. Keep the phase across short scheduling delays,
+ * but start a fresh period after a missed frame or an interval change.
+ */
+static void
+wait_swap_interval(struct stw_framebuffer *fb, int interval)
+{
+   const int hz = stw_dev->refresh_rate;
+   const int64_t period = (INT64_C(1000000000) * interval + hz / 2) / hz;
+   int64_t now = os_time_get_nano();
+   int64_t deadline = fb->swap_deadline_ns;
+   if (fb->swap_period_ns != period || deadline - now > period)
+      deadline = now;
+
+   if (deadline > now) {
+      /* Sleep() alone can round a 144 Hz frame up to a full system tick. */
+      if (!fb->swap_timer) {
+         fb->swap_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                TIMER_MODIFY_STATE | SYNCHRONIZE);
+         if (!fb->swap_timer)
+            fb->swap_timer = INVALID_HANDLE_VALUE;
+      }
+      now = os_time_get_nano();
+      if (deadline > now) {
+         LARGE_INTEGER due;
+         due.QuadPart = -((deadline - now + 99) / 100);
+         if (fb->swap_timer == INVALID_HANDLE_VALUE ||
+             !SetWaitableTimer(fb->swap_timer, &due, 0, NULL, NULL, FALSE) ||
+             WaitForSingleObject(fb->swap_timer, INFINITE) != WAIT_OBJECT_0)
+            os_time_nanosleep_until(deadline);
+         now = os_time_get_nano();
+      }
+   }
+   fb->swap_period_ns = period;
+   fb->swap_deadline_ns = (now - deadline >= period ? now : deadline) + period;
+}
+""",
+        "WGL: pace software swaps against monotonic nanosecond deadlines",
+    )
+    replace_once(
+        stw_fb_c,
+        """   if (interval != 0 && !fb->winsys_framebuffer) {
+      wait_swap_interval(fb, interval);
+   }
+""",
+        """   if (interval > 0 && !fb->winsys_framebuffer && !stw_dev->zink) {
+      wait_swap_interval(fb, interval);
+   } else {
+      fb->swap_period_ns = 0;
+   }
+""",
+        "WGL: bypass software pacing for interval zero, winsys presentation and Zink",
     )
 
     stw_si_c = root / "src/gallium/frontends/wgl/stw_ext_swapinterval.c"
@@ -4802,7 +5168,7 @@ def main() -> None:
         "#include \"stw_framebuffer.h\"\n"
         "#include \"stw_st.h\"\n"
         "#ifdef GALLIUM_ZINK\n"
-        "extern void zink_kopper_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval);\n"
+        "extern bool zink_kopper_try_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval);\n"
         "#endif\n"
         "\n"
         "WINGDIAPI BOOL APIENTRY\n"
@@ -4820,18 +5186,36 @@ def main() -> None:
         "   if (!os_get_option(\"WGL_SWAP_INTERVAL\")) {\n"
         "      int eff = (stw_dev->zink && interval > 1) ? 1 : interval;\n"
         "      struct stw_framebuffer *fb = ctx->current_framebuffer;\n"
-        "      fb->swap_interval = eff;\n"
-        "#ifdef GALLIUM_ZINK\n"
-        "      if (stw_dev->zink && fb->drawable && ctx->st && ctx->st->pipe) {\n"
-        "         _mesa_glthread_finish(ctx->st->ctx);\n"
-        "         struct pipe_resource *ptex =\n"
-        "            stw_get_framebuffer_resource(fb->drawable, ST_ATTACHMENT_BACK_LEFT);\n"
-        "         if (!ptex)\n"
-        "            ptex = stw_get_framebuffer_resource(fb->drawable, ST_ATTACHMENT_FRONT_LEFT);\n"
-        "         if (ptex)\n"
-        "            zink_kopper_set_swap_interval(ctx->st->pipe, ptex, eff);\n"
-        "      }\n"
-        "#endif\n"
+        """#ifdef GALLIUM_ZINK
+      if (stw_dev->zink) {
+         stw_framebuffer_lock(fb);
+         if (fb->swap_interval == eff && fb->kopper_interval_applied &&
+             fb->drawable && !fb->must_resize) {
+            stw_framebuffer_unlock(fb);
+            return TRUE;
+         }
+         fb->swap_interval = eff;
+         fb->kopper_interval_applied = false;
+         stw_framebuffer_unlock(fb);
+
+         if (fb->drawable && ctx->st && ctx->st->pipe) {
+            /* The GL worker may itself need the framebuffer lock. */
+            _mesa_glthread_finish(ctx->st->ctx);
+            stw_framebuffer_lock(fb);
+            struct pipe_resource *ptex =
+               stw_get_framebuffer_resource(fb->drawable, ST_ATTACHMENT_BACK_LEFT);
+            if (!ptex)
+               ptex = stw_get_framebuffer_resource(fb->drawable, ST_ATTACHMENT_FRONT_LEFT);
+            if (ptex && fb->swap_interval == eff)
+               fb->kopper_interval_applied =
+                  zink_kopper_try_set_swap_interval(ctx->st->pipe, ptex, eff);
+            stw_framebuffer_unlock(fb);
+         }
+         return TRUE;
+      }
+#endif
+      fb->swap_interval = eff;
+"""
         "   }\n"
         "   return true;\n"
         "}\n"
