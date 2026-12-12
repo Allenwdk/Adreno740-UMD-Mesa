@@ -1,0 +1,1286 @@
+diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+index 6c64e64..95ab3bd 100644
+--- a/src/freedreno/drm/freedreno_device.c
++++ b/src/freedreno/drm/freedreno_device.c
+@@ -135,6 +135,17 @@ fail:
+ struct fd_device *
+ fd_device_new_dup(int fd)
+ {
++#ifdef FD_WDDM
++   if (fd_wddm_ref(fd) < 0)
++      return NULL;
++   struct fd_device *dev = fd_device_new(fd);
++   if (!dev) {
++      fd_wddm_close(fd);
++      return NULL;
++   }
++   dev->closefd = 1;
++   return dev;
++#else
+    int dup_fd = os_dupfd_cloexec(fd);
+    struct fd_device *dev = fd_device_new(dup_fd);
+    if (dev)
+@@ -142,6 +153,7 @@ fd_device_new_dup(int fd)
+    else
+       close(dup_fd);
+    return dev;
++#endif
+ }
+ 
+ /* Convenience helper to open the drm device and return new fd_device:
+@@ -210,8 +222,13 @@ fd_device_del(struct fd_device *dev)
+    if (fd_device_threaded_submit(dev))
+       util_queue_destroy(&dev->submit_queue);
+ 
+-   if (dev->closefd)
++   if (dev->closefd) {
++#ifdef FD_WDDM
++      fd_wddm_close(dev->fd);
++#else
+       close(dev->fd);
++#endif
++   }
+ 
+    free(dev);
+ }
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index 4f96c15..118f923 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -98,6 +98,7 @@ struct fd_fence {
+     */
+    struct util_queue_fence ready;
+ 
++   int submit_error;   /* published by the submit worker before ready */
+    uint32_t kfence;     /* kernel fence */
+    uint32_t ufence;     /* userspace fence */
+ 
+@@ -223,7 +224,7 @@ struct fd_bo {
+       NO_CACHE = 0,
+       BO_CACHE = 1,
+       RING_CACHE = 2,
+-   } bo_reuse : 2;
++   } bo_reuse : 3;
+ 
+    /* Most recent index in submit's bo table, used to optimize the common
+     * case where a bo is used many times in the same submit.
+diff --git a/src/freedreno/drm/freedreno_pipe.c b/src/freedreno/drm/freedreno_pipe.c
+index 53b7228..66e085c 100644
+--- a/src/freedreno/drm/freedreno_pipe.c
++++ b/src/freedreno/drm/freedreno_pipe.c
+@@ -175,13 +175,24 @@ int
+ fd_pipe_wait_timeout(struct fd_pipe *pipe, const struct fd_fence *fence,
+                      uint64_t timeout)
+ {
++#ifdef FD_WDDM
++   /* A later GPU fence may pass a failed submission's userspace value. */
++   if (!timeout && fd_fence_after(fence->ufence, pipe->control->fence))
++      return -ETIMEDOUT;
++   fd_pipe_flush(pipe, fence->ufence);
++   util_queue_fence_wait((struct util_queue_fence *)&fence->ready);
++   if (fence->submit_error)
++      return fence->submit_error;
++#endif
+    if (!fd_fence_after(fence->ufence, pipe->control->fence))
+       return 0;
+ 
+    if (!timeout)
+       return -ETIMEDOUT;
+ 
++#ifndef FD_WDDM
+    fd_pipe_flush(pipe, fence->ufence);
++#endif
+ 
+    return pipe->funcs->wait(pipe, fence, timeout);
+ }
+diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+index 3a243b6..5f540e9 100644
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -496,8 +496,8 @@ bool fd_dbg(void);
+       mesa_loge("%s:%d: " fmt, __func__, __LINE__, ##__VA_ARGS__);             \
+    } while (0)
+ 
+-#define U642VOID(x) ((void *)(unsigned long)(x))
+-#define VOID2U64(x) ((uint64_t)(unsigned long)(x))
++#define U642VOID(x) ((void *)(uintptr_t)(x))
++#define VOID2U64(x) ((uint64_t)(uintptr_t)(x))
+ 
+ #ifdef HAVE_VALGRIND
+ #include <memcheck.h>
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index f18294c..f0f67dd 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -35,6 +35,28 @@ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
+                       enum fd_ringbuffer_flags flags);
+ 
+ 
++static unsigned
++append_submit_bo(struct fd_submit_sp *submit, struct fd_bo ***bos,
++                 unsigned *count, unsigned *capacity, struct fd_bo *bo)
++{
++   if (*count >= FD_WDDM_MAX_BOS) {
++      submit->build_error = -E2BIG;
++      return UINT32_MAX;
++   }
++   if (*count == *capacity) {
++      unsigned size = *capacity ? *capacity * 2 : 16;
++      struct fd_bo **grown = realloc(*bos, size * sizeof(*grown));
++      if (!grown) {
++         submit->build_error = -ENOMEM;
++         return UINT32_MAX;
++      }
++      *bos = grown;
++      *capacity = size;
++   }
++   (*bos)[*count] = fd_bo_ref(bo);
++   return (*count)++;
++}
++
+ static inline bool
+ check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
+ {
+@@ -53,7 +75,10 @@ check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool che
+       } else if (unlikely(check)) {
+          return false;
+       } else {
+-         idx = APPEND(submit, suballoc_bos, fd_bo_ref(bo));
++         idx = append_submit_bo(submit, &submit->suballoc_bos, &submit->nr_suballoc_bos,
++                                &submit->max_suballoc_bos, bo);
++         if (idx == UINT32_MAX)
++            return false;
+ 
+          _mesa_hash_table_insert_pre_hashed(
+                submit->suballoc_bo_table, hash, bo, (void *)(uintptr_t)idx);
+@@ -96,7 +121,10 @@ check_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
+       } else if (unlikely(check)) {
+          return ~0;
+       } else {
+-         idx = APPEND(submit, bos, fd_bo_ref(bo));
++         idx = append_submit_bo(submit, &submit->bos, &submit->nr_bos,
++                                &submit->max_bos, bo);
++         if (idx == UINT32_MAX)
++            return UINT32_MAX;
+ 
+          _mesa_hash_table_insert_pre_hashed(submit->bo_table, hash, bo,
+                                             (void *)(uintptr_t)idx);
+@@ -236,7 +264,17 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+    struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
+    struct fd_pipe *pipe = submit->pipe;
+ 
+-   fd_submit->flush_submit_list(&fd_submit->submit_list);
++   int ret = fd_submit->flush_submit_list(&fd_submit->submit_list);
++   fd_submit->out_fence->submit_error = ret;
++   if (ret) {
++      /* An early allocation failure can leave deferred references unmerged. */
++      foreach_submit_safe (pending, &fd_submit->submit_list) {
++         if (pending == submit)
++            break;
++         list_del(&pending->node);
++         fd_submit_del(pending);
++      }
++   }
+ 
+    pthread_mutex_lock(&flush_mtx);
+    assert(fd_fence_before(pipe->last_submit_fence, fd_submit->base.fence));
+@@ -347,6 +385,20 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+       flush_deferred_submits(dev);
+    }
+ 
++#ifdef FD_WDDM
++   /* Include the unfinalized primary and its command BOs. Overcounting
++    * duplicates is conservative and only causes an earlier flush. */
++   if (!list_is_empty(&dev->deferred_submits)) {
++      unsigned cmds = fd_ringbuffer_cmd_count(submit->primary);
++      unsigned bos = to_fd_submit_sp(submit)->nr_bos + cmds;
++      foreach_submit (pending, &dev->deferred_submits) {
++         cmds += to_fd_ringbuffer_sp(pending->primary)->u.nr_cmds;
++         bos += to_fd_submit_sp(pending)->nr_bos;
++      }
++      if (cmds > FD_WDDM_MAX_CMDS || bos > FD_WDDM_MAX_BOS)
++         flush_deferred_submits(dev);
++   }
++#endif
+    list_addtail(&fd_submit_ref(submit)->node, &dev->deferred_submits);
+ 
+    if (!dev->deferred_submits_fence)
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.h b/src/freedreno/drm/freedreno_ringbuffer_sp.h
+index 27d1873..9d611cb 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.h
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.h
+@@ -25,19 +25,26 @@
+  * (but still builds a bos table)
+  */
+ 
++#define FD_WDDM_MAX_CMDS 512u
++#define FD_WDDM_MAX_BOS 65536u
++
+ typedef int (*flush_submit_list_fn)(struct list_head *submit_list);
+ 
+ struct fd_submit_sp {
+    struct fd_submit base;
+ 
+-   DECLARE_ARRAY(struct fd_bo *, bos);
++   /* WDDM permits 65536 BOs, one beyond DECLARE_ARRAY's 16-bit count. */
++   struct fd_bo **bos;
++   unsigned nr_bos, max_bos;
++   int build_error;
+ 
+    /* Keep a separate table of sub-alloc BOs.. the backing objects are
+     * tracked in the main bos table (because this is what the kernel
+     * sees), but we need to attach userspace fences to the sub-alloc'd
+     * BOs so the driver knows when they are idle
+     */
+-   DECLARE_ARRAY(struct fd_bo *, suballoc_bos);
++   struct fd_bo **suballoc_bos;
++   unsigned nr_suballoc_bos, max_suballoc_bos;
+ 
+    /* maps fd_bo to idx in bos table: */
+    struct hash_table *bo_table;
+diff --git a/src/freedreno/drm/meson.build b/src/freedreno/drm/meson.build
+index 944ce83..3494d02 100644
+--- a/src/freedreno/drm/meson.build
++++ b/src/freedreno/drm/meson.build
+@@ -48,6 +48,10 @@ libfreedreno_drm_msm_files = files(
+ )
+ libfreedreno_drm_files += libfreedreno_drm_msm_files
+ 
++if host_machine.system() == 'windows' and with_gallium_freedreno
++  libfreedreno_drm_files += files('wddm/fd_wddm.c')
++endif
++
+ libfreedreno_drm_virtio_files = files(
+   'virtio/virtio_bo.c',
+   'virtio/virtio_device.c',
+diff --git a/src/freedreno/drm/msm/msm_ringbuffer_sp.c b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
+index d2608a1..1abec62 100644
+--- a/src/freedreno/drm/msm/msm_ringbuffer_sp.c
++++ b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
+@@ -16,6 +16,14 @@
+ #include "freedreno_rd_output.h"
+ #include "msm_priv.h"
+ 
++#ifdef FD_WDDM
++_Static_assert(sizeof(struct drm_msm_gem_submit) == 72, "MSM submit ABI");
++_Static_assert(sizeof(struct drm_msm_gem_submit_cmd) == 32, "MSM command ABI");
++_Static_assert(sizeof(struct drm_msm_gem_submit_bo) == 16, "MSM BO ABI");
++_Static_assert(offsetof(struct drm_msm_gem_submit, bos) == 16, "MSM bos offset");
++_Static_assert(offsetof(struct drm_msm_gem_submit, cmds) == 24, "MSM cmds offset");
++#endif
++
+ static int
+ flush_submit_list(struct list_head *submit_list)
+ {
+@@ -37,10 +45,19 @@ flush_submit_list(struct list_head *submit_list)
+     */
+    foreach_submit (submit, submit_list) {
+       assert(submit->pipe == &msm_pipe->base);
+-      nr_cmds += to_fd_ringbuffer_sp(submit->primary)->u.nr_cmds;
++      if (to_fd_submit_sp(submit)->build_error)
++         return to_fd_submit_sp(submit)->build_error;
++      unsigned n = to_fd_ringbuffer_sp(submit->primary)->u.nr_cmds;
++      if (n > FD_WDDM_MAX_CMDS - nr_cmds)
++         return -E2BIG;
++      nr_cmds += n;
+    }
+ 
+-   struct drm_msm_gem_submit_cmd cmds[nr_cmds];
++   if (!nr_cmds)
++      return -EINVAL;
++   struct drm_msm_gem_submit_cmd *cmds = calloc(nr_cmds, sizeof(*cmds));
++   if (!cmds)
++      return -ENOMEM;
+ 
+    unsigned cmd_idx = 0;
+ 
+@@ -100,20 +117,15 @@ flush_submit_list(struct list_head *submit_list)
+       req.flags |= MSM_SUBMIT_FENCE_FD_OUT;
+    }
+ 
+-   /* Needs to be after get_cmd() as that could create bos/cmds table:
+-    *
+-    * NOTE allocate on-stack in the common case, but with an upper-
+-    * bound to limit on-stack allocation to 4k:
+-    */
+-   const unsigned bo_limit = 4096 / sizeof(struct drm_msm_gem_submit_bo);
+-   bool bos_on_stack = fd_submit->nr_bos < bo_limit;
+-   struct drm_msm_gem_submit_bo
+-      _submit_bos[bos_on_stack ? fd_submit->nr_bos : 0];
+-   struct drm_msm_gem_submit_bo *submit_bos;
+-   if (bos_on_stack) {
+-      submit_bos = _submit_bos;
+-   } else {
+-      submit_bos = malloc(fd_submit->nr_bos * sizeof(submit_bos[0]));
++   if (fd_submit->build_error || fd_submit->nr_bos > FD_WDDM_MAX_BOS) {
++      free(cmds);
++      return fd_submit->build_error ? fd_submit->build_error : -E2BIG;
++   }
++   struct drm_msm_gem_submit_bo *submit_bos =
++      calloc(fd_submit->nr_bos, sizeof(*submit_bos));
++   if (!submit_bos) {
++      free(cmds);
++      return -ENOMEM;
+    }
+ 
+    for (unsigned i = 0; i < fd_submit->nr_bos; i++) {
+@@ -141,8 +153,8 @@ flush_submit_list(struct list_head *submit_list)
+ 
+    msm_dump_rd(pipe, &req);
+ 
+-   if (!bos_on_stack)
+-      free(submit_bos);
++   free(submit_bos);
++   free(cmds);
+ 
+    if (fd_submit->in_fence_fd != -1)
+       close(fd_submit->in_fence_fd);
+diff --git a/src/freedreno/drm/wddm/fd_wddm.c b/src/freedreno/drm/wddm/fd_wddm.c
+index c72555c..6d1d4e4 100644
+--- a/src/freedreno/drm/wddm/fd_wddm.c
++++ b/src/freedreno/drm/wddm/fd_wddm.c
+@@ -27,6 +27,7 @@
+ #endif
+ #include <windows.h>
+ #include <winternl.h>
++#include <limits.h>
+ #include <d3dkmthk.h>
+ 
+ #include "xf86drm.h"
+@@ -101,6 +102,7 @@ fd_wddm_open(fd_wddm_escape_fn escape, void *ctx)
+ 
+ /* ---- Standalone GDI32 D3DKMT escape channel for Vulkan Turnip & OpenGL WGL ICDs ---- */
+ struct fd_wddm_kmt_ctx {
++   LUID luid;
+    HMODULE gdi32;
+    D3DKMT_HANDLE hAdapter;
+    D3DKMT_HANDLE hDevice;
+@@ -310,6 +312,7 @@ fd_wddm_open_kmt(void)
+       return -1;
+    }
+ 
++   LUID luid = {0};
+    D3DKMT_HANDLE matchedAdapter = 0;
+    D3DKMT_HANDLE matchedDevice = 0;
+ 
+@@ -333,6 +336,7 @@ fd_wddm_open_kmt(void)
+                      if (NT_SUCCESS(pfnCreateDev(&cd))) {
+                         if (fd_wddm_probe_adapter(pfnEscape, ha, cd.hDevice)) {
+                            matchedAdapter = ha;
++                           luid = infos[i].AdapterLuid;
+                            matchedDevice = cd.hDevice;
+                            continue;
+                         }
+@@ -362,6 +366,7 @@ fd_wddm_open_kmt(void)
+             if (NT_SUCCESS(pfnCreateDev(&cd))) {
+                if (fd_wddm_probe_adapter(pfnEscape, oa.hAdapter, cd.hDevice)) {
+                   matchedAdapter = oa.hAdapter;
++                  luid = oa.AdapterLuid;
+                   matchedDevice = cd.hDevice;
+                } else {
+                   D3DKMT_DESTROYDEVICE dd = { cd.hDevice };
+@@ -393,6 +398,7 @@ fd_wddm_open_kmt(void)
+       return -1;
+    }
+    k->gdi32 = gdi32;
++   k->luid = luid;
+    k->hAdapter = matchedAdapter;
+    k->hDevice = matchedDevice;
+    k->pfnEscape = pfnEscape;
+@@ -540,6 +546,36 @@ fd_wddm_detach(void *ctx)
+    ReleaseSRWLockExclusive(&fds_lock);
+ }
+ 
++int
++fd_wddm_ref(int fd)
++{
++   unsigned i = (unsigned)fd - FD_WDDM_BASE;
++   int result = -1;
++   AcquireSRWLockExclusive(&fds_lock);
++   if (i < FD_WDDM_MAX && fds[i].refs > 0 && fds[i].refs < INT_MAX) {
++      fds[i].refs++;
++      result = fd;
++   }
++   ReleaseSRWLockExclusive(&fds_lock);
++   return result;
++}
++
++int
++fd_wddm_get_luid(int fd, unsigned long *low, long *high)
++{
++   unsigned i = (unsigned)fd - FD_WDDM_BASE;
++   int result = -1;
++   AcquireSRWLockShared(&fds_lock);
++   if (i < FD_WDDM_MAX && fds[i].refs > 0 && fds[i].escape == fd_wddm_kmt_escape) {
++      struct fd_wddm_kmt_ctx *k = fds[i].ctx;
++      *low = k->luid.LowPart;
++      *high = k->luid.HighPart;
++      result = 0;
++   }
++   ReleaseSRWLockShared(&fds_lock);
++   return result;
++}
++
+ int
+ fd_wddm_close(int fd)
+ {
+diff --git a/src/freedreno/drm/wddm/fd_wddm_compat.h b/src/freedreno/drm/wddm/fd_wddm_compat.h
+index 7f30700..caaee6f 100644
+--- a/src/freedreno/drm/wddm/fd_wddm_compat.h
++++ b/src/freedreno/drm/wddm/fd_wddm_compat.h
+@@ -15,6 +15,8 @@ char *fd_wddm_strndup(const char *s, size_t n);
+ int fd_wddm_ftruncate(int fd, long long len);
+ FILE *fd_wddm_open_memstream(char **ptr, size_t *size);
+ int fd_wddm_open_kmt(void);
++int fd_wddm_ref(int fd);
++int fd_wddm_get_luid(int fd, unsigned long *low, long *high);
+ int fd_wddm_close(int fd);
+ int fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
+                                unsigned *out_bo, unsigned *out_offset,
+diff --git a/src/freedreno/drm/wddm/include/xf86drm.h b/src/freedreno/drm/wddm/include/xf86drm.h
+index a4d86ae..a85091d 100644
+--- a/src/freedreno/drm/wddm/include/xf86drm.h
++++ b/src/freedreno/drm/wddm/include/xf86drm.h
+@@ -110,6 +110,8 @@ int drmGetNodeTypeFromFd(int fd);
+ typedef int (*fd_wddm_escape_fn)(void *ctx, void *data, unsigned size);
+ int fd_wddm_open(fd_wddm_escape_fn escape, void *ctx);
+ int fd_wddm_open_kmt(void);
++int fd_wddm_ref(int fd);
++int fd_wddm_get_luid(int fd, unsigned long *low, long *high);
+ int fd_wddm_close(int fd);
+ /* the D3D device behind ctx is gone: its slots must never escape again */
+ void fd_wddm_detach(void *ctx);
+diff --git a/src/freedreno/meson.build b/src/freedreno/meson.build
+index e8f01b8..be2cc64 100644
+--- a/src/freedreno/meson.build
++++ b/src/freedreno/meson.build
+@@ -22,7 +22,7 @@ subdir('ir2')
+ subdir('ir3')
+ subdir('fdl')
+ 
+-if system_has_kms_drm
++if system_has_kms_drm or (host_machine.system() == 'windows' and with_gallium_freedreno)
+   subdir('drm')
+ endif
+ 
+diff --git a/src/gallium/auxiliary/renderonly/renderonly.h b/src/gallium/auxiliary/renderonly/renderonly.h
+index de22b37..ae787e2 100644
+--- a/src/gallium/auxiliary/renderonly/renderonly.h
++++ b/src/gallium/auxiliary/renderonly/renderonly.h
+@@ -105,7 +105,11 @@ renderonly_get_handle(struct renderonly_scanout *scanout,
+       return false;
+ 
+    assert(handle->type == WINSYS_HANDLE_TYPE_KMS);
++#ifdef _WIN32
++   handle->handle = (HANDLE)(uintptr_t)scanout->handle;
++#else
+    handle->handle = scanout->handle;
++#endif
+    handle->stride = scanout->stride;
+ 
+    return true;
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_context.h b/src/gallium/drivers/freedreno/a6xx/fd6_context.h
+index e27d81a..ec4209b 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_context.h
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_context.h
+@@ -24,14 +24,14 @@
+ struct fd6_lrz_state {
+    union {
+       struct {
+-         bool enable : 1;
+-         bool write : 1;
+-         bool test : 1;
+-         bool z_bounds_enable : 1;
+-         enum fd_lrz_direction direction : 2;
++         uint32_t enable : 1;
++         uint32_t write : 1;
++         uint32_t test : 1;
++         uint32_t z_bounds_enable : 1;
++         uint32_t direction : 2;   /* enum fd_lrz_direction */
+ 
+          /* this comes from the fs program state, rather than zsa: */
+-         enum a6xx_ztest_mode z_mode : 2;
++         uint32_t z_mode : 2;      /* enum a6xx_ztest_mode */
+       };
+       uint32_t val : 8;
+    };
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
+index e5ce65a..bdbc9e5 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
+@@ -79,7 +79,7 @@ static enum a6xx_ztest_mode
+ compute_ztest_mode(struct fd6_emit *emit, bool lrz_valid) assert_dt
+ {
+    if (emit->prog->lrz_mask.z_mode != A6XX_INVALID_ZTEST)
+-      return emit->prog->lrz_mask.z_mode;
++      return (enum a6xx_ztest_mode)emit->prog->lrz_mask.z_mode;
+ 
+    struct fd_context *ctx = emit->ctx;
+    struct fd6_zsa_stateobj *zsa = fd6_zsa_stateobj(ctx->zsa);
+@@ -213,7 +213,7 @@ compute_lrz_state(struct fd6_emit *emit) assert_dt
+     * to the point where the overly-conservative test is incorrect.
+     */
+    if (zsa->base.depth_writemask) {
+-      rsc->lrz_direction = lrz.direction;
++      rsc->lrz_direction = (enum fd_lrz_direction)lrz.direction;
+    }
+ 
+    return lrz;
+@@ -246,8 +246,8 @@ build_lrz(struct fd6_emit *emit) assert_dt
+                .disable_on_wrong_dir = false,  /* a6xx only */
+       ))
+       .add(A6XX_RB_LRZ_CNTL(.enable = lrz.enable, ))
+-      .add(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = lrz.z_mode, ))
+-      .add(GRAS_SU_DEPTH_PLANE_CNTL(CHIP, .z_mode = lrz.z_mode, ));
++      .add(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = (enum a6xx_ztest_mode)lrz.z_mode, ))
++      .add(GRAS_SU_DEPTH_PLANE_CNTL(CHIP, .z_mode = (enum a6xx_ztest_mode)lrz.z_mode, ));
+ 
+    return crb;
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
+index e642299..3032dd5 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.c
++++ b/src/gallium/drivers/freedreno/freedreno_context.c
+@@ -691,9 +691,11 @@ fd_context_init(struct fd_context *ctx, struct pipe_screen *pscreen,
+    pctx->emit_string_marker = fd_emit_string_marker;
+    pctx->set_debug_callback = fd_set_debug_callback;
+    pctx->get_device_reset_status = fd_get_device_reset_status;
++#ifndef FD_WDDM
+    pctx->create_fence_fd = fd_create_pipe_fence_fd;
+    pctx->fence_server_sync = fd_pipe_fence_server_sync;
+    pctx->fence_server_signal = fd_pipe_fence_server_signal;
++#endif
+    pctx->texture_barrier = fd_texture_barrier;
+    pctx->memory_barrier = fd_memory_barrier;
+ 
+@@ -752,6 +754,9 @@ fail:
+ struct pipe_context *
+ fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
+ {
++#ifdef FD_WDDM
++   return pctx;
++#else
+    struct fd_context *ctx = fd_context(pctx);
+ 
+    if (!(flags & PIPE_CONTEXT_PREFER_THREADED))
+@@ -779,4 +784,5 @@ fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
+    }
+ 
+    return tc;
++#endif
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index b0638e1..2c8c627 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -139,8 +139,8 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
+    if (fence->last_fence)
+       return fd_pipe_fence_finish(pscreen, pctx, fence->last_fence, timeout);
+ 
+-   if (fence->last_fence)
+-      fence = fence->last_fence;
++   if (!fence->fence)
++      return false;
+ 
+    if (fence->use_fence_fd) {
+       assert(fence->fence);
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index baf584c..a280383 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -356,6 +356,10 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
+    struct fd_batch *batch;
+    bool fallback = false;
+ 
++#ifdef FD_WDDM
++   if (prsc->bind & PIPE_BIND_SCANOUT)
++      return false;
++#endif
+    if (prsc->next)
+       return false;
+ 
+@@ -737,6 +741,11 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+ static void
+ invalidate_resource(struct fd_resource *rsc, unsigned usage) assert_dt
+ {
++#ifdef FD_WDDM
++   /* DXGI retains the exported GEM identity for the whole generation. */
++   if (rsc->b.b.bind & PIPE_BIND_SCANOUT)
++      return;
++#endif
+    bool needs_flush = pending(rsc, !!(usage & PIPE_MAP_WRITE));
+    unsigned op = translate_usage(usage);
+ 
+@@ -869,6 +878,10 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+                      prsc, level, usage, box->width, box->height, box->x, box->y);
+    }
+ 
++#ifdef FD_WDDM
++   if (prsc->bind & PIPE_BIND_SCANOUT)
++      usage &= ~PIPE_MAP_DISCARD_WHOLE_RESOURCE;
++#endif
+    if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) {
+       invalidate_resource(rsc, usage);
+    } else {
+@@ -1500,7 +1513,7 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
+       assert(handle.type == WINSYS_HANDLE_TYPE_FD);
+       rsc = fd_resource(pscreen->resource_from_handle(
+          pscreen, tmpl, &handle, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE));
+-      close(handle.handle);
++      close((int)(intptr_t)handle.handle);
+       if (!rsc)
+          return NULL;
+ 
+@@ -1889,10 +1902,12 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
+    if (!screen->layout_resource_for_handle)
+       screen->layout_resource_for_handle = fd_layout_resource_for_handle;
+ 
++#ifndef FD_WDDM
+    /* GL_EXT_memory_object */
+    pscreen->memobj_create_from_handle = fd_memobj_create_from_handle;
+    pscreen->memobj_destroy = fd_memobj_destroy;
+    pscreen->resource_from_memobj = fd_resource_from_memobj;
++#endif
+ }
+ 
+ static void
+@@ -1919,3 +1934,34 @@ fd_resource_context_init(struct pipe_context *pctx)
+    pctx->invalidate_resource = fd_invalidate_resource;
+    pctx->get_sample_position = u_default_get_sample_position;
+ }
++
++#ifdef FD_WDDM
++bool
++fd_wddm_export_scanout(struct pipe_resource *resource, uint32_t *name,
++                       uint32_t *pitch, uint32_t *size, uint32_t *offset)
++{
++   if (!resource || !(resource->bind & PIPE_BIND_SCANOUT) ||
++       resource->target != PIPE_TEXTURE_2D || resource->nr_samples > 1 ||
++       resource->nr_storage_samples > 1)
++      return false;
++   struct fd_resource *rsc = fd_resource(resource);
++   if (!rsc->bo || rsc->layout.tile_mode || rsc->layout.ubwc)
++      return false;
++
++   uint32_t stride = fd_resource_pitch(rsc, 0);
++   uint32_t off = fd_resource_offset(rsc, 0, 0);
++   uint32_t bytes = fd_bo_size(rsc->bo);
++   uint32_t gem = 0;
++   if (off || !stride || !bytes ||
++       (uint64_t)stride < (uint64_t)resource->width0 * 4 ||
++       (uint64_t)stride * resource->height0 > bytes ||
++       fd_bo_get_name(rsc->bo, &gem) || !gem)
++      return false;
++
++   *name = gem;
++   *pitch = stride;
++   *size = bytes;
++   *offset = off;
++   return true;
++}
++#endif
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.h b/src/gallium/drivers/freedreno/freedreno_resource.h
+index d3ad635..1379c33 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.h
++++ b/src/gallium/drivers/freedreno/freedreno_resource.h
+@@ -100,6 +100,11 @@ fd_resource_tracking_reference(struct fd_resource_tracking **ptr,
+    *ptr = track;
+ }
+ 
++#ifdef FD_WDDM
++bool fd_wddm_export_scanout(struct pipe_resource *resource, uint32_t *name,
++                            uint32_t *pitch, uint32_t *size, uint32_t *offset);
++#endif
++
+ /**
+  * A resource (any buffer/texture/image/etc)
+  */
+@@ -147,7 +152,7 @@ struct fd_resource {
+    /* LRZ */
+    struct fdl_lrz_layout lrz_layout;
+    bool lrz_valid : 1;
+-   enum fd_lrz_direction lrz_direction : 2;
++   enum fd_lrz_direction lrz_direction : 3;
+    struct fd_bo *lrz;
+ };
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index bf1b3dd..ce7e6a2 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -19,6 +19,9 @@
+ #include "util/u_screen.h"
+ #include "util/u_string.h"
+ #include "util/xmlconfig.h"
++#ifdef FD_WDDM
++#include "compiler/glsl_types.h"
++#endif
+ 
+ #include "util/os_time.h"
+ 
+@@ -183,6 +186,9 @@ fd_screen_destroy(struct pipe_screen *pscreen)
+ 
+    free(screen->perfcntr_queries);
+    free(screen);
++#ifdef FD_WDDM
++   glsl_type_singleton_decref();
++#endif
+ }
+ 
+ static uint64_t
+@@ -720,9 +726,15 @@ fd_init_screen_caps(struct fd_screen *screen)
+    caps->query_memory_info = get_memory_size(screen) != 0;
+ 
+    caps->uma = true;
++#ifdef FD_WDDM
++   caps->memobj = false;
++   caps->native_fence_fd = false;
++   caps->fence_signal = false;
++#else
+    caps->memobj = fd_device_version(screen->dev) >= FD_VERSION_MEMORY_FD;
+    caps->native_fence_fd = fd_device_version(screen->dev) >= FD_VERSION_FENCE_FD;
+    caps->fence_signal = screen->has_syncobj;
++#endif
+    caps->cull_distance = is_a6xx(screen);
+    caps->shader_stencil_export = is_a6xx(screen);
+    caps->two_sided_color = false;
+@@ -827,7 +839,15 @@ fd_screen_bo_get_handle(struct pipe_screen *pscreen, struct fd_bo *bo,
+    whandle->stride = stride;
+ 
+    if (whandle->type == WINSYS_HANDLE_TYPE_SHARED) {
+-      return fd_bo_get_name(bo, &whandle->handle) == 0;
++      uint32_t name;
++      if (fd_bo_get_name(bo, &name) != 0)
++         return false;
++#ifdef FD_WDDM
++      whandle->handle = (HANDLE)(uintptr_t)name;
++#else
++      whandle->handle = name;
++#endif
++      return true;
+    } else if (whandle->type == WINSYS_HANDLE_TYPE_KMS) {
+       if (screen->ro) {
+          return renderonly_get_handle(scanout, whandle);
+@@ -835,15 +855,20 @@ fd_screen_bo_get_handle(struct pipe_screen *pscreen, struct fd_bo *bo,
+          uint32_t handle = fd_bo_handle(bo);
+          if (!handle)
+             return false;
++#ifdef FD_WDDM
++         whandle->handle = (HANDLE)(uintptr_t)handle;
++#else
+          whandle->handle = handle;
++#endif
+          return true;
+       }
++#ifndef FD_WDDM
+    } else if (whandle->type == WINSYS_HANDLE_TYPE_FD) {
+       int fd = fd_bo_dmabuf(bo);
+       if (fd < 0)
+          return false;
+       whandle->handle = fd;
+-      return true;
++#endif
+    } else {
+       return false;
+    }
+@@ -913,7 +938,20 @@ fd_screen_bo_from_handle(struct pipe_screen *pscreen,
+ {
+    struct fd_screen *screen = fd_screen(pscreen);
+    struct fd_bo *bo;
++#ifdef FD_WDDM
++   uintptr_t handle = (uintptr_t)whandle->handle;
++   if (handle > UINT32_MAX)
++      return NULL;
+ 
++   if (whandle->type == WINSYS_HANDLE_TYPE_SHARED) {
++      bo = fd_bo_from_name(screen->dev, (uint32_t)handle);
++   } else if (whandle->type == WINSYS_HANDLE_TYPE_KMS) {
++      bo = fd_bo_from_handle(screen->dev, (uint32_t)handle, 0);
++   } else {
++      DBG("Attempt to import unsupported handle type %d", whandle->type);
++      return NULL;
++   }
++#else
+    if (whandle->type == WINSYS_HANDLE_TYPE_SHARED) {
+       bo = fd_bo_from_name(screen->dev, whandle->handle);
+    } else if (whandle->type == WINSYS_HANDLE_TYPE_KMS) {
+@@ -924,9 +962,10 @@ fd_screen_bo_from_handle(struct pipe_screen *pscreen,
+       DBG("Attempt to import unsupported handle type %d", whandle->type);
+       return NULL;
+    }
++#endif
+ 
+    if (!bo) {
+-      DBG("ref name 0x%08x failed", whandle->handle);
++      DBG("ref name 0x%08x failed", (unsigned)(uintptr_t)whandle->handle);
+       return NULL;
+    }
+ 
+@@ -992,8 +1031,13 @@ fd_screen_create(int fd,
+ 
+    fd_screen_debug_init();
+ 
+-   if (!screen)
++   if (!screen) {
++      fd_device_del(dev);
+       return NULL;
++   }
++#ifdef FD_WDDM
++   glsl_type_singleton_init_or_ref();
++#endif
+ 
+ #ifdef HAVE_PERFETTO
+    fd_perfetto_init();
+@@ -1207,6 +1251,7 @@ fd_screen_create(int fd,
+ 
+    pscreen->fence_reference = _fd_fence_ref;
+    pscreen->fence_finish = fd_pipe_fence_finish;
++#ifndef FD_WDDM
+    pscreen->fence_get_fd = fd_pipe_fence_get_fd;
+ 
+    if (screen->has_syncobj)
+@@ -1215,6 +1260,7 @@ fd_screen_create(int fd,
+    pscreen->query_dmabuf_modifiers = fd_screen_query_dmabuf_modifiers;
+    pscreen->is_dmabuf_modifier_supported =
+       fd_screen_is_dmabuf_modifier_supported;
++#endif
+ 
+    pscreen->get_device_uuid = fd_screen_get_device_uuid;
+    pscreen->get_driver_uuid = fd_screen_get_driver_uuid;
+diff --git a/src/gallium/frontends/wgl/stw_ext_swapinterval.c b/src/gallium/frontends/wgl/stw_ext_swapinterval.c
+index 764ca52..af15efa 100644
+--- a/src/gallium/frontends/wgl/stw_ext_swapinterval.c
++++ b/src/gallium/frontends/wgl/stw_ext_swapinterval.c
+@@ -59,6 +59,10 @@ wglSwapIntervalEXT(int interval)
+    if (!os_get_option("WGL_SWAP_INTERVAL")) {
+       int eff = (stw_dev->zink && interval > 1) ? 1 : interval;
+       struct stw_framebuffer *fb = ctx->current_framebuffer;
++#ifdef GALLIUM_FREEDRENO
++      if (fb->winsys_framebuffer && eff > 4)
++         eff = 4;
++#endif
+       fb->swap_interval = eff;
+ #ifdef GALLIUM_ZINK
+       if (stw_dev->zink && fb->drawable && ctx->st && ctx->st->pipe) {
+diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
+index a4109e2..4de6d5c 100644
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -322,7 +322,8 @@ stw_framebuffer_create(HDC hdc, HWND hWnd, const struct stw_pixelformat_info *pf
+    fb->hWnd = hWnd;
+    fb->hDC = hdc;
+ 
+-   if (fb->hWnd && stw_dev->stw_winsys->create_framebuffer)
++   if (fb->hWnd && owner == STW_FRAMEBUFFER_WGL_WINDOW &&
++       stw_dev->stw_winsys->create_framebuffer)
+       fb->winsys_framebuffer =
+          stw_dev->stw_winsys->create_framebuffer(stw_dev->screen, hWnd, pfi->iPixelFormat);
+ 
+@@ -347,6 +348,8 @@ stw_framebuffer_create(HDC hdc, HWND hWnd, const struct stw_pixelformat_info *pf
+    fb->pfi = pfi;
+    fb->drawable = stw_st_create_framebuffer( fb, fscreen );
+    if (!fb->drawable) {
++      if (fb->winsys_framebuffer)
++         fb->winsys_framebuffer->destroy(fb->winsys_framebuffer, NULL);
+       FREE( fb );
+       return NULL;
+    }
+@@ -743,6 +746,13 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+       return true;
+    }
+ 
++#ifdef GALLIUM_FREEDRENO
++   /* A detached producer may have left a fence for this exact back buffer.
++    * Never flush a context that is current on another drawable. */
++   if (fb->winsys_framebuffer && fb->winsys_framebuffer->direct_scanout &&
++       (!ctx || ctx->current_framebuffer != fb))
++      return stw_st_swap_framebuffer_locked(NULL, hdc, fb->drawable);
++#endif
+    if (ctx) {
+       if (ctx->hud) {
+          /* Display the HUD */
+@@ -754,6 +764,10 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+       }
+ 
+       if (ctx->current_framebuffer == fb) {
++#ifdef GALLIUM_FREEDRENO
++         if (fb->winsys_framebuffer && fb->winsys_framebuffer->direct_scanout)
++            return stw_st_swap_framebuffer_locked(ctx->st, hdc, fb->drawable);
++#endif
+          /* flush current context */
+          stw_st_flush(ctx->st, fb->drawable, ST_FLUSH_END_OF_FRAME);
+       }
+diff --git a/src/gallium/frontends/wgl/stw_pixelformat.c b/src/gallium/frontends/wgl/stw_pixelformat.c
+index f7fd58e..cd16ee0 100644
+--- a/src/gallium/frontends/wgl/stw_pixelformat.c
++++ b/src/gallium/frontends/wgl/stw_pixelformat.c
+@@ -111,6 +111,9 @@ stw_pf_depth_stencil[] = {
+ static const unsigned
+ stw_pf_flag[] = {
+    0,
++#ifdef GALLIUM_FREEDRENO
++   PFD_DOUBLEBUFFER, /* WGL_SWAP_UNDEFINED_ARB for flip-discard */
++#endif
+    PFD_DOUBLEBUFFER | PFD_SWAP_EXCHANGE,
+    PFD_SUPPORT_GDI,
+    PFD_DOUBLEBUFFER | PFD_SWAP_EXCHANGE | PFD_SUPPORT_GDI,
+diff --git a/src/gallium/frontends/wgl/stw_st.c b/src/gallium/frontends/wgl/stw_st.c
+index 07e4d68..3d3cf7c 100644
+--- a/src/gallium/frontends/wgl/stw_st.c
++++ b/src/gallium/frontends/wgl/stw_st.c
+@@ -57,6 +57,9 @@ struct stw_st_framebuffer {
+    bool front_offscreen;
+    unsigned texture_width, texture_height;
+    unsigned texture_mask;
++#ifdef GALLIUM_FREEDRENO
++   struct pipe_fence_handle *producer;
++#endif
+ };
+ 
+ static uint32_t stwfb_ID = 0;
+@@ -176,6 +179,17 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+    templ.array_size = 1;
+    templ.last_level = 0;
+ 
++#ifdef GALLIUM_FREEDRENO
++   /* Flip-discard has no persistent front. Retire the chain on the first
++    * request for one and keep the drawable on the preserved GDI path. */
++   struct stw_winsys_framebuffer *ws = stwfb->fb->winsys_framebuffer;
++   if (ws && ws->direct_scanout && (mask & ST_ATTACHMENT_FRONT_LEFT_MASK)) {
++      ws->destroy(ws, st->pipe);
++      stwfb->fb->winsys_framebuffer = NULL;
++      p_atomic_inc(&stwfb->base.stamp);
++   }
++#endif
++
+    /* d3d12 can't draw to its front buffer, and a zink swapchain may have no image for it
+     * while the back holds one, so once the front is used, draw both offscreen
+     */
+@@ -208,6 +222,13 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+          templ.nr_samples = templ.nr_storage_samples = 1;
+          templ.format = stwfb->stvis.color_format;
+          stwfb->fb->winsys_framebuffer->resize(stwfb->fb->winsys_framebuffer, st->pipe, &templ);
++#ifdef GALLIUM_FREEDRENO
++         if (ws->acquire_back && !ws->direct_scanout) {
++            /* Shell setup/resize failed. Retire before allocating GDI storage. */
++            ws->destroy(ws, st->pipe);
++            stwfb->fb->winsys_framebuffer = NULL;
++         }
++#endif
+       }
+    }
+ 
+@@ -261,7 +282,8 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+       if (format != PIPE_FORMAT_NONE) {
+          templ.format = format;
+ 
+-         if ((bind & PIPE_BIND_DEPTH_STENCIL) == 0 && stw_st_offscreen(stwfb)) {
++         if ((bind & PIPE_BIND_DEPTH_STENCIL) == 0 && stw_st_offscreen(stwfb) &&
++             !stwfb->msaa_textures[i]) {
+             templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+             templ.nr_samples = templ.nr_storage_samples =
+                MAX2(stwfb->stvis.samples, 1);
+@@ -293,6 +315,16 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+                                                              &templ,
+                                                              data);
+          } else {
++#endif
++#ifdef GALLIUM_FREEDRENO
++            if (stwfb->fb->winsys_framebuffer && ws->direct_scanout) {
++               if (i == ST_ATTACHMENT_BACK_LEFT) {
++                  if (!ws->acquire_back(ws, &stwfb->textures[i]))
++                     mask &= ~ST_ATTACHMENT_BACK_LEFT_MASK;
++               } else {
++                  stwfb->textures[i] = stw_dev->screen->resource_create(stw_dev->screen, &templ);
++               }
++            } else
+ #endif
+             if (stwfb->fb->winsys_framebuffer)
+                stwfb->textures[i] = stwfb->fb->winsys_framebuffer->get_resource(
+@@ -341,6 +373,12 @@ stw_st_framebuffer_validate(struct st_context *st,
+ 
+    stw_framebuffer_lock(stwfb->fb);
+ 
++#ifdef GALLIUM_FREEDRENO
++   /* A new writer, or a change of storage, invalidates the saved producer. */
++   if (stwfb->producer && (stwfb->fb->must_resize ||
++       (statt_mask & (ST_ATTACHMENT_FRONT_LEFT_MASK | ST_ATTACHMENT_BACK_LEFT_MASK))))
++      stw_dev->screen->fence_reference(stw_dev->screen, &stwfb->producer, NULL);
++#endif
+    if (stwfb->fb->must_resize || (statt_mask & ST_ATTACHMENT_FRONT_LEFT_MASK) ||
+        (statt_mask & ~stwfb->texture_mask)) {
+       stw_st_framebuffer_validate_locked(st, &stwfb->base,
+@@ -348,6 +386,15 @@ stw_st_framebuffer_validate(struct st_context *st,
+       stwfb->fb->must_resize = false;
+    }
+ 
++#ifdef GALLIUM_FREEDRENO
++   if (stwfb->fb->winsys_framebuffer && stwfb->fb->winsys_framebuffer->direct_scanout &&
++       (statt_mask & ST_ATTACHMENT_BACK_LEFT_MASK) &&
++       (!stwfb->textures[ST_ATTACHMENT_BACK_LEFT] ||
++        (stw_st_offscreen(stwfb) && !stwfb->msaa_textures[ST_ATTACHMENT_BACK_LEFT]))) {
++      stw_framebuffer_unlock(stwfb->fb);
++      return false;
++   }
++#endif
+    struct pipe_resource **textures =
+       stw_st_offscreen(stwfb) ? stwfb->msaa_textures
+                               : stwfb->textures;
+@@ -396,6 +443,26 @@ notify_before_flush_cb(void* _args)
+       pipe->flush_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT]);
+ }
+ 
++#ifdef GALLIUM_FREEDRENO
++/* The caller finishes glthread before locking the drawable. Resolve MSAA in
++ * the usual flush callback and retain the producer across a context unbind. */
++static bool
++stw_fd_flush_complete(struct st_context *st, struct stw_st_framebuffer *stwfb,
++                      unsigned flags)
++{
++   struct pipe_screen *screen = stw_dev->screen;
++   if (st) {
++      struct notify_before_flush_cb_args args = {st, stwfb, flags};
++      screen->fence_reference(screen, &stwfb->producer, NULL);
++      st_context_flush(st, flags & ~(ST_FLUSH_WAIT | ST_FLUSH_FRONT),
++                       &stwfb->producer, notify_before_flush_cb, &args);
++      st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
++   }
++   return stwfb->producer && screen->fence_finish(screen, st ? st->pipe : NULL,
++                                                  stwfb->producer, 500000000ULL);
++}
++#endif
++
+ void
+ stw_st_flush(struct st_context *st,
+              struct pipe_frontend_drawable *drawable,
+@@ -408,6 +475,19 @@ stw_st_flush(struct st_context *st,
+ 
+    _mesa_glthread_finish(st->ctx);
+ 
++#ifdef GALLIUM_FREEDRENO
++   if (flags & ST_FLUSH_WAIT) {
++      stw_framebuffer_lock(stwfb->fb);
++      struct stw_winsys_framebuffer *ws = stwfb->fb->winsys_framebuffer;
++      if (ws && ws->direct_scanout) {
++         if (!stw_fd_flush_complete(st, stwfb, flags))
++            SetLastError(ERROR_GEN_FAILURE);
++         stw_framebuffer_unlock(stwfb->fb);
++         return;
++      }
++      stw_framebuffer_unlock(stwfb->fb);
++   }
++#endif
+    args.st = st;
+    args.stwfb = stwfb;
+    args.flags = flags;
+@@ -545,6 +625,11 @@ stw_st_destroy_framebuffer_locked(struct pipe_frontend_drawable *drawable)
+       pipe_resource_reference(&stwfb->textures[i], NULL);
+    }
+ 
++#ifdef GALLIUM_FREEDRENO
++   if (stwfb->producer)
++      stw_dev->screen->fence_reference(stw_dev->screen, &stwfb->producer, NULL);
++#endif
++
+    /* Notify the st manager that the framebuffer interface is no
+     * longer valid.
+     */
+@@ -566,6 +651,29 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
+    struct pipe_resource *ptex;
+    unsigned mask;
+ 
++#ifdef GALLIUM_FREEDRENO
++   struct stw_framebuffer *fb = stwfb->fb;
++   struct stw_winsys_framebuffer *ws = fb->winsys_framebuffer;
++   if (ws && ws->direct_scanout) {
++      if (!stwfb->textures[back] || !stw_fd_flush_complete(st, stwfb, ST_FLUSH_END_OF_FRAME)) {
++         stw_framebuffer_unlock(fb);
++         SetLastError(ERROR_GEN_FAILURE);
++         return false;
++      }
++
++      int interval = fb->swap_interval < 0 ? stw_dev->swap_interval : fb->swap_interval;
++      bool shown = ws->present_resource(ws, stwfb->textures[back], interval);
++      if (shown) {
++         stw_dev->screen->fence_reference(stw_dev->screen, &stwfb->producer, NULL);
++         pipe_resource_reference(&stwfb->textures[back], NULL);
++         stwfb->texture_mask &= ~ST_ATTACHMENT_BACK_LEFT_MASK;
++         p_atomic_inc(&stwfb->base.stamp);
++      }
++      stw_framebuffer_update(fb);
++      stw_framebuffer_unlock(fb);
++      return shown;
++   }
++#endif
+    bool ret = stw_st_framebuffer_present_locked(hdc, &stwfb->base, back);
+    if (!ret)
+       return false;
+diff --git a/src/gallium/frontends/wgl/stw_winsys.h b/src/gallium/frontends/wgl/stw_winsys.h
+index 0a268f2..af039bf 100644
+--- a/src/gallium/frontends/wgl/stw_winsys.h
++++ b/src/gallium/frontends/wgl/stw_winsys.h
+@@ -65,6 +65,13 @@ struct stw_winsys_framebuffer
+    void
+    (*set_latency)(struct stw_winsys_framebuffer *fb,
+                   int latency);
++
++#ifdef GALLIUM_FREEDRENO
++   /* Called under the drawable lock. acquire_back returns an owned ref. */
++   bool (*acquire_back)(struct stw_winsys_framebuffer *, struct pipe_resource **);
++   bool (*present_resource)(struct stw_winsys_framebuffer *, struct pipe_resource *, int);
++   bool direct_scanout;
++#endif
+ };
+ 
+ struct stw_winsys
+diff --git a/src/gallium/targets/wgl/wgl.c b/src/gallium/targets/wgl/wgl.c
+index 100753a..aee5cdb 100644
+--- a/src/gallium/targets/wgl/wgl.c
++++ b/src/gallium/targets/wgl/wgl.c
+@@ -64,6 +64,39 @@
+ #include "zink/zink_public.h"
+ #endif
+ 
++#ifdef GALLIUM_FREEDRENO
++#include "xf86drm.h"
++#include "util/xmlconfig.h"
++#include "util/u_inlines.h"
++#include "util/u_transfer.h"
++#include "util/format/u_format.h"
++#include "renderonly/renderonly.h"
++
++struct pipe_screen *fd_screen_create(int fd, const struct pipe_screen_config *config, struct renderonly *ro);
++struct stw_winsys_framebuffer *freedreno_wgl_create_framebuffer(struct pipe_screen *screen, HWND hWnd, int iPixelFormat);
++static bool use_freedreno = false;
++static const driOptionDescription fd_driconf[] = {
++#include "freedreno/driinfo_freedreno.h"
++};
++
++void
++renderonly_scanout_destroy(struct renderonly_scanout *scanout, struct renderonly *ro)
++{
++   (void)scanout;
++   (void)ro;
++}
++
++struct renderonly_scanout *
++renderonly_create_gpu_import_for_resource(struct pipe_resource *rsc, struct renderonly *ro,
++                                          struct winsys_handle *out_handle)
++{
++   (void)rsc;
++   (void)ro;
++   (void)out_handle;
++   return NULL;
++}
++#endif
++
+ #ifdef GALLIUM_LLVMPIPE
+ static bool use_llvmpipe = false;
+ #endif
+@@ -84,6 +117,28 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
+ {
+    struct pipe_screen* screen = NULL;
+ 
++#ifdef GALLIUM_FREEDRENO
++   if (strcmp(driver, "freedreno") == 0) {
++      int fd = fd_wddm_open_kmt();
++      if (fd >= 0) {
++         driOptionCache fd_options_info = {0};
++         driOptionCache fd_options = {0};
++         struct pipe_screen_config fd_config = {
++            .options = &fd_options,
++            .options_info = &fd_options_info,
++         };
++         driParseOptionInfo(&fd_options_info, fd_driconf, ARRAY_SIZE(fd_driconf));
++         screen = fd_screen_create(fd, &fd_config, NULL);
++         fd_wddm_close(fd);
++         driDestroyOptionCache(&fd_options);
++         driDestroyOptionInfo(&fd_options_info);
++         if (screen) {
++            use_freedreno = true;
++            winsys->destroy(winsys);
++         }
++      }
++   }
++#endif
+ #ifdef GALLIUM_LLVMPIPE
+    if (strcmp(driver, "llvmpipe") == 0) {
+       screen = llvmpipe_create_screen(winsys);
+@@ -126,6 +181,9 @@ wgl_screen_create(HDC hDC)
+ 
+    const char *const drivers[] = {
+       debug_get_option_gallium_driver(),
++#ifdef GALLIUM_FREEDRENO
++      sw_only ? "" : "freedreno",
++#endif
+ #ifdef GALLIUM_D3D12
+       sw_only ? "" : "d3d12",
+ #endif
+@@ -179,6 +237,43 @@ wgl_present(struct pipe_screen *screen,
+    struct sw_displaytarget *dt = NULL;
+ #endif
+ 
++#ifdef GALLIUM_FREEDRENO
++   if (use_freedreno) {
++      if (!hDC || !res)
++         return;
++      struct pipe_context *pctx = ctx;
++      if (!pctx)
++         return;
++      struct pipe_transfer *transfer = NULL;
++      void *map = pipe_texture_map(pctx, res, 0, 0, PIPE_MAP_READ,
++                                   0, 0, res->width0, res->height0, &transfer);
++      if (map && transfer) {
++         unsigned cpp = util_format_get_blocksize(res->format);
++         unsigned bpp = util_format_get_blocksizebits(res->format);
++         BITMAPV5HEADER bmi;
++         memset(&bmi, 0, sizeof(bmi));
++         bmi.bV5Size = sizeof(BITMAPV5HEADER);
++         bmi.bV5Width = (LONG)(transfer->stride / (cpp ? cpp : 4));
++         bmi.bV5Height = -(LONG)res->height0;
++         bmi.bV5Planes = 1;
++         bmi.bV5BitCount = (WORD)(bpp ? bpp : 32);
++         bmi.bV5Compression = BI_RGB;
++         if (res->format == PIPE_FORMAT_R8G8B8X8_UNORM ||
++             res->format == PIPE_FORMAT_R8G8B8A8_UNORM) {
++            bmi.bV5Compression = BI_BITFIELDS;
++            bmi.bV5RedMask = 0x000000ff;
++            bmi.bV5GreenMask = 0x0000ff00;
++            bmi.bV5BlueMask = 0x00ff0000;
++         }
++         StretchDIBits(hDC, 0, 0, res->width0, res->height0,
++                       0, 0, res->width0, res->height0,
++                       map, (BITMAPINFO *)&bmi, 0, SRCCOPY);
++         pipe_texture_unmap(pctx, transfer);
++      }
++      return;
++   }
++#endif
++
+ #ifdef GALLIUM_LLVMPIPE
+    if (use_llvmpipe) {
+       winsys = llvmpipe_screen(screen)->winsys;
+@@ -230,6 +325,10 @@ wgl_create_framebuffer(struct pipe_screen *screen,
+                        HWND hWnd,
+                        int iPixelFormat)
+ {
++#ifdef GALLIUM_FREEDRENO
++   if (use_freedreno)
++      return freedreno_wgl_create_framebuffer(screen, hWnd, iPixelFormat);
++#endif
+ #ifdef GALLIUM_D3D12
+    if (use_d3d12)
+       return d3d12_wgl_create_framebuffer(screen, hWnd, iPixelFormat);
+@@ -246,6 +345,12 @@ wgl_get_name(void)
+ static const driOptionDescription *
+ wgl_get_driconf(unsigned *count)
+ {
++#ifdef GALLIUM_FREEDRENO
++   if (use_freedreno) {
++      *count = ARRAY_SIZE(fd_driconf);
++      return fd_driconf;
++   }
++#endif
+ #ifdef GALLIUM_ZINK
+    static const driOptionDescription zink_driconf[] = {
+       #include "zink/driinfo_zink.h"
