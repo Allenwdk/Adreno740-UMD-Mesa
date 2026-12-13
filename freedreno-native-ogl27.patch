@@ -1000,29 +1000,30 @@ index e642299..2569a39 100644
 +#endif
  }
 diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
-index b0638e1..8270783 100644
+index b0638e1..b8c2513 100644
 --- a/src/gallium/drivers/freedreno/freedreno_fence.c
 +++ b/src/gallium/drivers/freedreno/freedreno_fence.c
 @@ -6,6 +6,10 @@
   *    Rob Clark <robclark@freedesktop.org>
   */
-
+ 
 +#include <errno.h>
 +#include "util/log.h"
 +#include "util/u_atomic.h"
 +#include "util/u_debug.h"
  #include "util/os_file.h"
  #include "util/u_inlines.h"
-
-@@ -133,25 +137,57 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
-     * yet, so always do fence_flush() *first* before delegating to
-     * fence->last_fence
+ 
+@@ -37,6 +41,21 @@ fence_flush(struct pipe_context *pctx, struct pipe_fence_handle *fence,
      */
+    in_dt
+ {
 +#ifdef FD_WDDM
 +   /* No TC, sync_file or imported semaphore fences here. A GL sync and
 +    * the presenter can share this handle. Never mutate fence->flushed
 +    * from either waiter or run context callbacks on the presenter.
 +    */
++   (void)timeout;
 +   if (fence->batch) {
 +      if (!pctx || pctx != &fence->batch->ctx->base) {
 +         mesa_loge("FD740 deferred fence on non-owner thread");
@@ -1030,11 +1031,20 @@ index b0638e1..8270783 100644
 +      }
 +      fd_batch_flush(fence->batch);
 +   }
++   return true;
 +#else
-    if (!fence_flush(pctx, fence, timeout))
-       return false;
+    if (fence->flushed)
+       return true;
+ 
+@@ -74,6 +93,7 @@ out:
+    assert(!fence->batch);
+    fence->flushed = true;
+    return true;
 +#endif
-
+ }
+ 
+ void
+@@ -139,19 +159,37 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
     if (fence->last_fence)
        return fd_pipe_fence_finish(pscreen, pctx, fence->last_fence, timeout);
  
@@ -1077,7 +1087,7 @@ index b0638e1..8270783 100644
 +#endif
 +   return ret == 0;
  }
-
+ 
  /* ctx may be NULL for fences created from the screen.  Such a fence holds a
 diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
 index accf366..03851f7 100644
