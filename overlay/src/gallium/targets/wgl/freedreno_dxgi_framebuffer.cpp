@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Experimental Gallium-owned linear scanout buffers for the A740 present-only UMD.
+// Gallium-owned linear scanout buffers for the A740 present-only UMD.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -15,12 +15,14 @@
 #include "stw_pixelformat.h"
 #include "stw_winsys.h"
 #include "a740_wsi_shell.h"
+#include "topazgpu_escape.h"
 
 extern "C" bool fd_wddm_export_scanout(pipe_resource *, uint32_t *, uint32_t *,
                                        uint32_t *, uint32_t *);
 
 namespace {
-constexpr unsigned count = 3;
+constexpr unsigned max_slots = FD_WDDM_SCANOUT_SLOTS;
+static_assert(max_slots <= A740_WSI_SHELL_MAX_BUFFERS);
 constexpr GUID factory1_id =
    {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
 constexpr GUID factory5_id =
@@ -34,7 +36,21 @@ struct ShellBinding {
 
 struct Slot {
    pipe_resource *resource;
+   uint64_t serial;
    bool presented;
+};
+
+struct Job {
+   pipe_fence_handle *fence;
+   uint64_t generation, serial;
+   unsigned index;
+};
+
+struct Guard {
+   SRWLOCK *lock;
+   explicit Guard(SRWLOCK &l) : lock(&l) { AcquireSRWLockExclusive(lock); }
+   ~Guard() { ReleaseSRWLockExclusive(lock); }
+   void wait(CONDITION_VARIABLE &cv) { SleepConditionVariableSRW(&cv, lock, INFINITE, 0); }
 };
 
 struct Framebuffer : stw_winsys_framebuffer {
@@ -48,9 +64,124 @@ struct Framebuffer : stw_winsys_framebuffer {
    ID3D11DeviceContext *context;
    UINT flags;
    A740WsiShellHook shell;
-   Slot slots[count];
+   Slot slots[max_slots];
+   unsigned count;
    unsigned acquired; // count means no outstanding acquisition
-   bool lost, occluded;
+   // The WGL drawable lock serializes producers. This separate lock
+   // protects the ring and publication of completed jobs to the producer.
+   SRWLOCK lock;
+   CONDITION_VARIABLE changed;
+   HANDLE thread;
+   Job jobs[2];
+   unsigned head, occupied, last_front;
+   uint64_t generation, serial;
+   bool stop, lost, occluded;
+
+   bool wait_drained()
+   {
+      Guard guard(lock);
+      while (occupied)
+         guard.wait(changed);
+      return !lost;
+   }
+
+   bool matches(const Job &job) const
+   {
+      return job.generation == generation && slots[job.index].serial == job.serial;
+   }
+
+   // Only the consumer touches DXGI while jobs are in flight. It never
+   // needs a pipe_context or the drawable lock to finish a submitted fence.
+   bool execute(Job &job, UINT sync)
+   {
+      // A slow producer is not a lost swapchain. Let MSM handle hang
+      // detection and propagate real submit/device errors.
+      int64_t start = fd_wddm_trace_begin();
+      bool done = screen->fence_finish(screen, nullptr, job.fence, UINT64_MAX);
+      fd_wddm_trace_end(FD_WDDM_PRODUCER, start);
+      screen->fence_reference(screen, &job.fence, nullptr);
+      if (!done || lost || !matches(job) || !IsWindow(window))
+         return false;
+
+      if (occluded) {
+         // No rotation is guaranteed on occlusion. Discard any predicted
+         // successors until the producer can resync to the real slot.
+         if (current() != LONG(job.index))
+            return true;
+         HRESULT test = chain->Present(0, DXGI_PRESENT_TEST);
+         if (test == DXGI_STATUS_OCCLUDED)
+            return true;
+         if (test != S_OK)
+            return false;
+         occluded = false;
+      }
+      BOOL fullscreen = TRUE;
+      UINT present_flags = 0;
+      if (!sync && (flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) &&
+          SUCCEEDED(chain->GetFullscreenState(&fullscreen, nullptr)) && !fullscreen)
+         present_flags = DXGI_PRESENT_ALLOW_TEARING;
+      if (current() != LONG(job.index))
+         return false;
+      start = fd_wddm_trace_begin();
+      HRESULT hr = chain->Present(sync, present_flags);
+      if (hr == DXGI_ERROR_INVALID_CALL && present_flags && current() == LONG(job.index)) {
+         present_flags = 0;
+         hr = chain->Present(0, 0);
+      }
+      fd_wddm_trace_end(present_flags ? FD_WDDM_TEARING : FD_WDDM_PRESENT, start);
+      if (!matches(job))
+         return false;
+      LONG actual = current();
+      occluded = hr == DXGI_STATUS_OCCLUDED;
+      if (occluded && actual == LONG(job.index))
+         return true;
+      if (!occluded && hr != S_OK)
+         return false;
+      slots[job.index].presented = true;
+      last_front = job.index;
+      return actual == LONG((job.index + 1) % count);
+   }
+
+   static DWORD WINAPI run(void *arg)
+   {
+      auto *fb = static_cast<Framebuffer *>(arg);
+      for (;;) {
+         Job job;
+         {
+            Guard guard(fb->lock);
+            while (!fb->occupied && !fb->stop)
+               guard.wait(fb->changed);
+            if (!fb->occupied)
+               return 0;
+            job = fb->jobs[fb->head];
+         }
+         bool ok = fb->execute(job, 0);
+         Guard guard(fb->lock);
+         fb->lost |= !ok;
+         fb->jobs[fb->head] = {};
+         fb->head = (fb->head + 1) % ARRAY_SIZE(fb->jobs);
+         --fb->occupied;
+         WakeAllConditionVariable(&fb->changed);
+      }
+   }
+
+   bool retire(unsigned i, const A740WsiShellHook &hook)
+   {
+      if (!slots[i].presented)
+         return true;
+      uint32_t result;
+      if (fd_wddm_wait_scanout_idle_v2(fd, hook.gem_bo[i], 25, 0, slots[i].serial, &result))
+         return false;
+      // Give a delayed compositor a second chance before failing acquire.
+      // Never reuse on a timeout, transport failure or generation change.
+      if ((result == TOPAZGPU_SCANOUT_TIMEOUT || result == TOPAZGPU_SCANOUT_BUSY) &&
+          fd_wddm_wait_scanout_idle_v2(fd, hook.gem_bo[i], 100, 0, slots[i].serial, &result))
+         return false;
+      if (result != TOPAZGPU_SCANOUT_RETIRED)
+         return false;
+      slots[i].presented = false;
+      return true;
+   }
 
    LONG current()
    {
@@ -67,20 +198,30 @@ struct Framebuffer : stw_winsys_framebuffer {
       device = nullptr;
    }
 
-   void release_slots()
+   void release_slots(const A740WsiShellHook &hook)
    {
       for (unsigned i = 0; i < count; ++i) {
-         if (slots[i].presented)
-            fd_wddm_wait_scanout_idle(fd, shell.gem_bo[i], 25);
+         // The runtime has detached these allocations. Never recycle a
+         // timed-out slot into a new generation.
+         retire(i, hook);
          pipe_resource_reference(&slots[i].resource, nullptr);
-         slots[i].presented = false;
+         slots[i] = {};
       }
    }
 
    ~Framebuffer()
    {
+      if (thread) {
+         {
+            Guard guard(lock);
+            stop = true;
+            WakeAllConditionVariable(&changed);
+         }
+         WaitForSingleObject(thread, INFINITE);
+         CloseHandle(thread);
+      }
       release_device();
-      release_slots();
+      release_slots(shell);
       if (umd) FreeLibrary(umd);
       if (d3d11) FreeLibrary(d3d11);
       if (dxgi) FreeLibrary(dxgi);
@@ -169,12 +310,14 @@ struct Framebuffer : stw_winsys_framebuffer {
 
    bool configure(pipe_context *pipe, const pipe_resource &source)
    {
+      if (!wait_drained())
+         return false;
       if (!source.width0 || !source.height0)
          return chain != nullptr;
       if (chain) {
          pipe_fence_handle *fence = nullptr;
          pipe->flush(pipe, &fence, 0);
-         bool done = fence && screen->fence_finish(screen, pipe, fence, 500000000ULL);
+         bool done = fence && screen->fence_finish(screen, pipe, fence, UINT64_MAX);
          if (fence)
             screen->fence_reference(screen, &fence, nullptr);
          if (!done)
@@ -201,9 +344,11 @@ struct Framebuffer : stw_winsys_framebuffer {
       next.width = templ.width0;
       next.height = templ.height0;
       next.bo_count = count;
-      pipe_resource *resources[count] = {};
+      pipe_resource *resources[max_slots] = {};
       for (unsigned i = 0; i < count; ++i) {
+         fd_wddm_set_scanout_hint(fd, 1);
          resources[i] = screen->resource_create(screen, &templ);
+         fd_wddm_set_scanout_hint(fd, 0);
          uint32_t pitch, size, offset;
          if (!resources[i] ||
              !fd_wddm_export_scanout(resources[i], &next.gem_bo[i], &pitch, &size, &offset) ||
@@ -230,13 +375,14 @@ struct Framebuffer : stw_winsys_framebuffer {
             pipe_resource_reference(&res, nullptr);
          return false;
       }
-      for (unsigned i = 0; i < count; ++i) {
-         if (slots[i].presented)
-            fd_wddm_wait_scanout_idle(fd, old.gem_bo[i], 25);
-         pipe_resource_reference(&slots[i].resource, nullptr);
-         slots[i] = {resources[i], false};
-      }
-      acquired = count;
+      if (fd_wddm_trace_begin())
+         fprintf(stderr, "FD740 DXGI %ux%u buffers=%u flags=%x\n",
+                 next.width, next.height, count, flags);
+      release_slots(old);
+      for (unsigned i = 0; i < count; ++i)
+         slots[i].resource = resources[i];
+      ++generation;
+      acquired = last_front = count;
       occluded = false;
       return true;
    }
@@ -245,61 +391,73 @@ struct Framebuffer : stw_winsys_framebuffer {
 bool acquire_back(stw_winsys_framebuffer *base, pipe_resource **out)
 {
    auto *fb = static_cast<Framebuffer *>(base);
-   LONG index = fb->current();
-   if (fb->lost || !fb->chain || index < 0 || unsigned(index) >= count ||
-       (fb->acquired != count && fb->acquired != unsigned(index)))
-      return false;
-   Slot &slot = fb->slots[index];
-   if (slot.presented) {
-      // ABI v1 has only a best-effort idle escape. Direct presentation
-      // stays opt-in until the KMD can return a checked release result.
-      fd_wddm_wait_scanout_idle(fb->fd, fb->shell.gem_bo[index], 25);
-      if (fb->current() != index)
+   unsigned index;
+   {
+      Guard guard(fb->lock);
+      if (fb->lost || !fb->chain)
          return false;
-      slot.presented = false;
+      // Reserve the successor of the queue tail even before DXGI has
+      // rotated. A pending job cannot be dropped without skipping a DXGI slot.
+      index = fb->acquired;
+      if (index == fb->count) {
+         if (fb->occupied) {
+            unsigned tail = (fb->head + fb->occupied - 1) % ARRAY_SIZE(fb->jobs);
+            index = (fb->jobs[tail].index + 1) % fb->count;
+         } else {
+            index = unsigned(fb->current());
+         }
+      }
    }
+   if (index >= fb->count || !fb->retire(index, fb->shell))
+      return false;
    fb->acquired = index;
-   pipe_resource_reference(out, slot.resource);
+   pipe_resource_reference(out, fb->slots[index].resource);
    return true;
 }
 
-bool present_resource(stw_winsys_framebuffer *base, pipe_resource *resource, int interval)
+bool present_resource(stw_winsys_framebuffer *base, pipe_resource *resource,
+                      pipe_fence_handle *producer, int interval)
 {
    auto *fb = static_cast<Framebuffer *>(base);
    unsigned index = fb->acquired;
-   if (fb->lost || !fb->chain || index >= count || fb->current() != LONG(index) ||
-       resource != fb->slots[index].resource || !IsWindow(fb->window))
+   if (!producer || !fb->chain || index >= fb->count || resource != fb->slots[index].resource)
       return false;
-   if (fb->occluded) {
-      HRESULT test = fb->chain->Present(0, DXGI_PRESENT_TEST);
-      if (test != S_OK) {
-         fb->lost = FAILED(test);
-         return false;
-      }
-      fb->occluded = false;
-   }
    UINT sync = interval < 0 ? 1 : interval > 4 ? 4 : interval;
-   BOOL fullscreen = TRUE;
-   UINT flags = 0;
-   if (!sync && (fb->flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) &&
-       SUCCEEDED(fb->chain->GetFullscreenState(&fullscreen, nullptr)) && !fullscreen)
-      flags = DXGI_PRESENT_ALLOW_TEARING;
-   HRESULT hr = fb->chain->Present(sync, flags);
-   if (hr != S_OK) {
-      fb->occluded = hr == DXGI_STATUS_OCCLUDED;
-      fb->lost = FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING;
-      return false;
+   if (!sync && !fb->thread)
+      fb->thread = CreateThread(nullptr, 0, Framebuffer::run, fb, 0, nullptr);
+   bool async = !sync && fb->thread;
+   Job job = {};
+   {
+      Guard guard(fb->lock);
+      if (fb->occupied && (!async || fb->occupied == ARRAY_SIZE(fb->jobs))) {
+         int64_t start = fd_wddm_trace_begin();
+         do {
+            guard.wait(fb->changed);
+         } while (fb->occupied && (!async || fb->occupied == ARRAY_SIZE(fb->jobs)));
+         fd_wddm_trace_end(FD_WDDM_QUEUE_FULL, start);
+      }
+      if (fb->lost || fb->stop)
+         return false;
+      job = {nullptr, fb->generation, ++fb->serial, index};
+      fb->screen->fence_reference(fb->screen, &job.fence, producer);
+      fb->slots[index].serial = job.serial;
+      fb->acquired = fb->count;
+      if (async) {
+         fb->jobs[(fb->head + fb->occupied) % ARRAY_SIZE(fb->jobs)] = job;
+         ++fb->occupied;
+         WakeConditionVariable(&fb->changed);
+         return true;
+      }
    }
-   fb->slots[index].presented = true;
-   fb->acquired = count;
-   return true;
+   fb->lost = !fb->execute(job, sync);
+   return !fb->lost;
 }
 } // namespace
 
 extern "C" stw_winsys_framebuffer *
 freedreno_wgl_create_framebuffer(pipe_screen *screen, HWND window, int pixel_format)
 {
-   if (!debug_get_bool_option("A740_FD_DIRECT_SCANOUT", false) || !IsWindow(window))
+   if (!debug_get_bool_option("A740_FD_DIRECT_SCANOUT", true) || !IsWindow(window))
       return nullptr;
    auto *info = stw_pixelformat_get_info(pixel_format);
    if (!info || !(info->pfd.dwFlags & PFD_DOUBLEBUFFER) ||
@@ -328,16 +486,29 @@ freedreno_wgl_create_framebuffer(pipe_screen *screen, HWND window, int pixel_for
    fb->window = window;
    fb->format = format;
    fb->fd = screen->get_screen_fd(screen);
-   fb->acquired = count;
+   if (fb->fd < 0) {
+      delete fb;
+      return nullptr;
+   }
+   fb->count = fd_wddm_scanout_count();
+   fb->acquired = fb->last_front = fb->count;
    fb->direct_scanout = true;
    fb->acquire_back = acquire_back;
    fb->present_resource = present_resource;
+   fb->drain = [](stw_winsys_framebuffer *base, pipe_resource **front) {
+      auto *fb = static_cast<Framebuffer *>(base);
+      if (!fb->wait_drained())
+         return false;
+      if (front && fb->last_front < fb->count)
+         pipe_resource_reference(front, fb->slots[fb->last_front].resource);
+      return true;
+   };
    fb->destroy = [](stw_winsys_framebuffer *base, pipe_context *) {
       delete static_cast<Framebuffer *>(base);
    };
    fb->resize = [](stw_winsys_framebuffer *base, pipe_context *pipe, pipe_resource *templ) {
       auto *fb = static_cast<Framebuffer *>(base);
-      fb->direct_scanout = !fb->lost && fb->configure(pipe, *templ);
+      fb->direct_scanout = fb->configure(pipe, *templ);
    };
    return fb;
 }
