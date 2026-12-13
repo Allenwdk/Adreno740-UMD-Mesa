@@ -1268,6 +1268,94 @@ tu_wsi_wddm_fd(VkDevice device)
     # Win32 hands off each image under async_lock, then returns it under
     # acquire_mutex. Only the owner may access its current generation.
     wsi_common = root / "src/vulkan/wsi/wsi_common.c"
+    # Cache only positive observations on private Windows fences. Vulkan
+    # requires host synchronization of reset with all users of the fence.
+    # A DRM handle can be recycled or moved, so it is not a cache key.
+    vk_fence = root / "src/vulkan/runtime/vk_fence.c"
+    replace_once(
+        root / "src/vulkan/runtime/vk_fence.h",
+        "   struct vk_sync *temporary;\n",
+        """   struct vk_sync *temporary;
+#if defined(FD_WDDM) && defined(_WIN32)
+   int wddm_complete;
+#endif
+""",
+        "WDDM: keep completion state on each zero-initialized VkFence",
+    )
+    replace_once(
+        vk_fence,
+        "      vk_fence_reset_temporary(device, fence);\n\n      VkResult result = vk_sync_reset",
+        """#if defined(FD_WDDM) && defined(_WIN32)
+      __atomic_store_n(&fence->wddm_complete, 0, __ATOMIC_RELEASE);
+#endif
+      vk_fence_reset_temporary(device, fence);
+
+      VkResult result = vk_sync_reset""",
+        "WDDM: invalidate cached completion even when reset fails",
+    )
+    replace_once(
+        vk_fence,
+        "VKAPI_ATTR VkResult VKAPI_CALL\nvk_common_GetFenceStatus(",
+        """#if defined(FD_WDDM) && defined(_WIN32)
+static VkResult
+wddm_wait_fence(struct vk_device *device, struct vk_fence *fence, uint64_t deadline)
+{
+   /* Concurrent status readers are allowed. Never remember a timeout,
+    * pending payload, temporary acquire sync or externally mutable fence. */
+   bool cache = !fence->temporary && !fence->permanent.flags;
+   if (cache && __atomic_load_n(&fence->wddm_complete, __ATOMIC_ACQUIRE))
+      return VK_SUCCESS;
+   VkResult result = vk_sync_wait(device, vk_fence_get_active_sync(fence),
+                                  0, VK_SYNC_WAIT_COMPLETE, deadline);
+   if (cache && result == VK_SUCCESS)
+      __atomic_store_n(&fence->wddm_complete, 1, __ATOMIC_RELEASE);
+   return result;
+}
+#endif
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_common_GetFenceStatus(""",
+        "WDDM: share successful private fence waits across status readers",
+    )
+    replace_once(
+        vk_fence,
+        """   VkResult result = vk_sync_wait(device, vk_fence_get_active_sync(fence),
+                                  0 /* wait_value */,
+                                  VK_SYNC_WAIT_COMPLETE,
+                                  0 /* abs_timeout_ns */);
+""",
+        """#if defined(FD_WDDM) && defined(_WIN32)
+   VkResult result = wddm_wait_fence(device, fence, 0);
+#else
+   VkResult result = vk_sync_wait(device, vk_fence_get_active_sync(fence),
+                                  0 /* wait_value */,
+                                  VK_SYNC_WAIT_COMPLETE,
+                                  0 /* abs_timeout_ns */);
+#endif
+""",
+        "WDDM: reuse completed private fence polls",
+    )
+    replace_once(
+        vk_fence,
+        "   STACK_ARRAY(struct vk_sync_wait, waits, fenceCount);\n",
+        """#if defined(FD_WDDM) && defined(_WIN32)
+   if (fenceCount == 1) {
+      VK_FROM_HANDLE(vk_fence, fence, pFences[0]);
+      VkResult waited = wddm_wait_fence(device, fence, abs_timeout_ns);
+      VkResult status = vk_device_check_status(device);
+      return status == VK_SUCCESS ? waited : status;
+   }
+#endif
+   STACK_ARRAY(struct vk_sync_wait, waits, fenceCount);
+""",
+        "WDDM: preserve device status checks and batched wait-any/all",
+    )
+    replace_once(
+        wsi_common,
+        '#include "vk_sync_dummy.h"\n',
+        '#include "vk_sync_dummy.h"\n#ifdef FD_WDDM\n#include "vk_drm_syncobj.h"\n#endif\n',
+        "WSI: identify Turnip DRM payloads",
+    )
     replace_once(
         root / "src/vulkan/wsi/wsi_common_private.h",
         "   bool acquired;\n   uint64_t present_serial;\n",
@@ -1292,6 +1380,39 @@ wsi_can_copy_payloads(const struct wsi_device *wsi, const struct vk_queue *queue
           info->commandBufferInfoCount == 0 &&
           queue->base.device->copy_sync_payloads != NULL;
 }
+
+#ifdef FD_WDDM
+/* The sole destination is a newly created or reset per-image throttle.
+ * Exchange private DRM handles, as in vk_drm_syncobj_move, without another
+ * reset. The producer can immediately reuse its now-unsignaled semaphore.
+ * Never exchange shared, temporary or timeline payloads. */
+static bool
+wsi_wddm_take_binary(struct vk_device *dev, VkSemaphore semaphore,
+                     VkFence fence, VkResult *result)
+{
+   VK_FROM_HANDLE(vk_semaphore, src, semaphore);
+   VK_FROM_HANDLE(vk_fence, dst, fence);
+   if (dev->copy_sync_payloads != vk_drm_syncobj_copy_payloads ||
+       src->type != VK_SEMAPHORE_TYPE_BINARY || src->temporary || dst->temporary ||
+       src->permanent.flags || dst->permanent.flags ||
+       src->permanent.type != dst->permanent.type ||
+       !vk_sync_type_is_drm_syncobj(src->permanent.type))
+      return false;
+
+   /* Immediate submits have already installed the binary payload. With
+    * deferred or threaded submission retain Mesa's materialization wait.
+    * An error must not consume the semaphore or retry via the copy path. */
+   *result = vk_device_is_lost(dev) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+   if (*result == VK_SUCCESS && dev->submit_mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE)
+      *result = vk_sync_wait(dev, &src->permanent, 0, VK_SYNC_WAIT_PENDING, UINT64_MAX);
+   if (*result == VK_SUCCESS) {
+      struct vk_drm_syncobj *from = vk_sync_as_drm_syncobj(&src->permanent);
+      struct vk_drm_syncobj *to = vk_sync_as_drm_syncobj(&dst->permanent);
+      SWAP(from->syncobj, to->syncobj);
+   }
+   return true;
+}
+#endif
 
 /* You can treat this like vkQueueSubmit2() except that it doesn't obey the
 """,
@@ -1355,7 +1476,8 @@ wsi_can_copy_payloads(const struct wsi_device *wsi, const struct vk_queue *queue
     replace_once(
         wsi_common,
         "      VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,\n",
-        """#ifdef FD_WDDM
+        """      VkResult result;
+#ifdef FD_WDDM
       /* Inspect imports before vk_device_copy_semaphore_payloads consumes
        * temporary payloads. Only track a direct signal or one private binary
        * transfer to the sole internal fence. Queue submits need their own wait.
@@ -1371,8 +1493,10 @@ wsi_can_copy_payloads(const struct wsi_device *wsi, const struct vk_queue *queue
                                  !sem->temporary && !sem->permanent.flags;
          }
       }
+      if (!(wddm_payload_ready && submit_info.waitSemaphoreInfoCount == 1 &&
+            wsi_wddm_take_binary(dev, semaphore_wait_infos[0].semaphore, fences[0], &result)))
 #endif
-      VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,
+         result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,
 """,
         "WSI: exclude GPU work, imported waits, additional signals and present fences",
     )
@@ -1381,8 +1505,7 @@ wsi_can_copy_payloads(const struct wsi_device *wsi, const struct vk_queue *queue
         "      image->present_serial = ++swapchain->present_serial;\n",
         """      image->present_serial = ++swapchain->present_serial;
 #ifdef FD_WDDM
-      /* Reached only after successful payload copy, including WAIT_PENDING
-       * on the source and a synchronous transfer to this exact fence.
+      /* Reached only after successful signal, transfer or move to this fence.
        */
       if (wddm_payload_ready && swapchain->blit.type == WSI_SWAPCHAIN_NO_BLIT &&
           swapchain->present_mode != VK_PRESENT_MODE_FIFO_KHR) {
@@ -1733,9 +1856,11 @@ wsi_win32_d3d11_present_exec(wsi_win32_swapchain *chain, const a740_present &job
    VK_FROM_HANDLE(vk_fence, fence, job.fence);
    auto *dev = vk_device_from_handle(chain->base.device);
    const bool fifo = job.mode == VK_PRESENT_MODE_FIFO_KHR;
+   int64_t start = fd_wddm_trace_begin();
    VkResult wr = vk_sync_wait(dev, vk_fence_get_active_sync(fence), 0,
                                fifo ? VK_SYNC_WAIT_PENDING : VK_SYNC_WAIT_COMPLETE,
                                os_time_get_absolute_timeout(500000000ULL));
+   fd_wddm_trace_end(FD_WDDM_PRODUCER, start);
    if (wr != VK_SUCCESS)
       return wr == VK_ERROR_DEVICE_LOST ? wr : VK_ERROR_OUT_OF_DATE_KHR;
    if (!wsi_win32_matches(chain, job))
@@ -1770,10 +1895,14 @@ wsi_win32_d3d11_present_exec(wsi_win32_swapchain *chain, const a740_present &job
    UINT flags = job.mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
                 (d.sc_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
               ? DXGI_PRESENT_ALLOW_TEARING : 0;
+   start = fd_wddm_trace_begin();
    HRESULT hr = d.sc->Present(fifo ? 1 : 0, flags);
    if (hr == DXGI_ERROR_INVALID_CALL && flags && wsi_win32_matches(chain, job) &&
-       wsi_win32_current_slot(chain) == job.image_index)
+       wsi_win32_current_slot(chain) == job.image_index) {
+      flags = 0;
       hr = d.sc->Present(0, 0);
+   }
+   fd_wddm_trace_end(flags ? FD_WDDM_TEARING : FD_WDDM_PRESENT, start);
    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
       return VK_ERROR_DEVICE_LOST;
    if (!wsi_win32_matches(chain, job))
@@ -2051,6 +2180,11 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
         "   }\n"
         "   chain->d3d11.active = true;\n"
         "   wsi_win32_d3d11_async_start(chain, num_images);\n"
+        '   if (fd_wddm_trace_begin())\n'
+        '      fprintf(stderr, "Turnip DXGI %ux%u buffers=%u mode=%u depth=%u flags=%x layout=%s\\n",\n'
+        '              extent.width, extent.height, num_images, (unsigned)chain->base.present_mode,\n'
+        '              chain->d3d11.async_init ? chain->d3d11.depth : 0u, chain->d3d11.sc_flags,\n'
+        '              chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT ? "linear" : "buffer-blit");\n'
         "   if (surface)\n"
         "      surface->current_swapchain = chain;\n"
         "   return true;\n"
@@ -2358,9 +2492,11 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
         """      // Charge both the image wait and scanout to the same monotonic deadline.
       const uint64_t deadline = os_time_get_absolute_timeout(info->timeout);
       uint32_t index;
+      int64_t start = fd_wddm_trace_begin();
       mtx_lock(&chain->acquire_mutex);
       VkResult ar = wsi_win32_acquire_idle_cpu_image_locked(chain, info, &index, deadline);
       mtx_unlock(&chain->acquire_mutex);
+      fd_wddm_trace_end(FD_WDDM_ACQUIRE, start);
       if (ar != VK_SUCCESS)
          return ar;
       auto *image = &chain->images[index];
@@ -2422,8 +2558,12 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
             wsi_win32_set_status(chain, pw == VK_ERROR_DEVICE_LOST ? pw : VK_ERROR_OUT_OF_DATE_KHR);
 
          EnterCriticalSection(&d.async_lock);
-         while (d.occupied >= d.depth && !d.async_stop && chain->status == VK_SUCCESS)
-            SleepConditionVariableCS(&d.async_cv_done, &d.async_lock, INFINITE);
+         if (d.occupied >= d.depth) {
+            int64_t start = fd_wddm_trace_begin();
+            while (d.occupied >= d.depth && !d.async_stop && chain->status == VK_SUCCESS)
+               SleepConditionVariableCS(&d.async_cv_done, &d.async_lock, INFINITE);
+            fd_wddm_trace_end(FD_WDDM_QUEUE_FULL, start);
+         }
          if (chain->status != VK_SUCCESS || d.async_stop) {
             VkResult err = d.async_stop ? VK_ERROR_OUT_OF_DATE_KHR : chain->status;
             LeaveCriticalSection(&d.async_lock);
@@ -2465,7 +2605,7 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
         "   if (!wsi_device->sw) {\n"
         "      VkPresentModeKHR pm = wsi_swapchain_get_present_mode(wsi_device, create_info);\n"
         "      unsigned min_bufs = (pm == VK_PRESENT_MODE_IMMEDIATE_KHR ||\n"
-        "                           pm == VK_PRESENT_MODE_MAILBOX_KHR) ? 4u : 3u;\n"
+        "                           pm == VK_PRESENT_MODE_MAILBOX_KHR) ? fd_wddm_scanout_count() : 3u;\n"
         "      if (num_images < min_bufs)\n"
         "         num_images = min_bufs;\n"
         "      if (num_images > A740_WSI_SHELL_MAX_BUFFERS)\n"
@@ -2505,10 +2645,9 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
         "      }\n"
         "      uint32_t bpp = 4u;\n"
         "      (void)wsi_win32_vk_to_dxgi_format(create_info->imageFormat, &bpp);\n"
-        "      /* Prefer direct zero-blit VK_IMAGE_TILING_LINEAR rendering whenever Turnip\n"
-        "       * supports every requested usage flag linearly (Adreno 740 still renders inside\n"
-        "       * on-chip GMEM and resolves straight into the linear DXGI scanout BO). */\n"
-        "      bool linear_ok = (create_info->imageArrayLayers == 1u);\n"
+        "      /* Keep scanout linear. For A/B testing use Mesa's normal optimal image\n"
+        "       * and GPU copy to the linear BO with MESA_VK_WSI_DEBUG=buffer. */\n"
+        "      bool linear_ok = create_info->imageArrayLayers == 1u && !(WSI_DEBUG & WSI_DEBUG_BUFFER);\n"
         "      if (linear_ok) {\n"
         "         VkFormatProperties fp;\n"
         "         memset(&fp, 0, sizeof(fp));\n"
@@ -2638,6 +2777,26 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
 
     # 8c. src/freedreno/vulkan/tu_knl.cc: unmap, sync_cache, enumerate, try_create
     tu_knl_cc = root / "src/freedreno/vulkan/tu_knl.cc"
+    replace_once(
+        tu_knl_cc,
+        """   return queue->device->instance->knl->queue_submit(queue, submit,
+                                                     waits, wait_count,
+                                                     signals, signal_count,
+                                                     u_trace_submission_data);
+""",
+        """#ifdef FD_WDDM
+   int64_t start = fd_wddm_trace_begin();
+#endif
+   VkResult result = queue->device->instance->knl->queue_submit(
+      queue, submit, waits, wait_count, signals, signal_count, u_trace_submission_data);
+#ifdef FD_WDDM
+   if (start)
+      fd_wddm_trace_end(FD_WDDM_SUBMIT, start);
+#endif
+   return result;
+""",
+        "Turnip: time the kernel backend including BO list locking and marshaling",
+    )
     replace_once(
         tu_knl_cc,
         "   if (reserve) {\n"
@@ -3935,6 +4094,21 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
     tu_img_cc = root / "src/freedreno/vulkan/tu_image.cc"
     replace_once(
         tu_img_cc,
+        "   TU_RMV(image_create, device, image);\n",
+        r"""#ifdef FD_WDDM
+   if (vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) &&
+       fd_wddm_trace_begin()) {
+      fprintf(stderr, "Turnip WSI image %ux%u tile=%u ubwc=%u\n",
+              pCreateInfo->extent.width, pCreateInfo->extent.height,
+              (unsigned)image->layout[0].tile_mode, (unsigned)image->layout[0].ubwc);
+   }
+#endif
+   TU_RMV(image_create, device, image);
+""",
+        "Turnip: report the selected WSI layout including linear probes",
+    )
+    replace_once(
+        tu_img_cc,
         "   case VK_IMAGE_VIEW_TYPE_3D:\n"
         "      args.type = FDL_VIEW_TYPE_3D;\n"
         "      break;\n",
@@ -4182,6 +4356,28 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
         "src/freedreno/vulkan/tu_clear_blit.cc: disable generic clear on 3D images (2d5d86f8)",
     )
     tu_cmd_cc = root / "src/freedreno/vulkan/tu_cmd_buffer.cc"
+    replace_once(
+        tu_cmd_cc,
+        """   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
+      tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+   else
+      tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+""",
+        """   const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
+#ifdef FD_WDDM
+   int64_t start = fd_wddm_trace_begin();
+#endif
+   if (sysmem)
+      tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+   else
+      tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+#ifdef FD_WDDM
+   if (start)
+      fd_wddm_trace_end(sysmem ? FD_WDDM_SYSMEM : FD_WDDM_GMEM, start);
+#endif
+""",
+        "Turnip: count render path selections and CPU command emission time",
+    )
     replace_once(
         tu_cmd_cc,
         "      if (iview && !(iview->image->vk.create_flags &\n"

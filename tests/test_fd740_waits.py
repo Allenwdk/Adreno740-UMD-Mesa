@@ -23,7 +23,10 @@ def main():
     shim = drm / "wddm/fd_wddm.c"
     msm = args.kmd / "src/msm.c"
     context = (fd / "freedreno_context.c").read_text().split("\nout:\n", 1)[1]
-    source = PRELUDE + function(shim, "int fd_wddm_clock_gettime(int clk, struct timespec *ts)\n{")
+    inline_bos = next(line for line in (drm / "freedreno_ringbuffer_sp.h").read_text().splitlines()
+                      if "struct fd_bo *inline_bos[" in line)
+    source = PRELUDE.replace("/* inline BO storage */", inline_bos)
+    source += function(shim, "int fd_wddm_clock_gettime(int clk, struct timespec *ts)\n{")
     source += function(drm / "msm/msm_common.h", "static inline void\nget_abs_timeout(")
     source += function(msm, "static ULONG ComputeWaitMs(")
     source += function(msm, "static ULONG SyncobjTimeoutMs(")
@@ -32,8 +35,13 @@ def main():
     source += function(drm / "freedreno_ringbuffer_sp.c", "void\nfd_fence_sp_kick(")
     source += function(drm / "freedreno_pipe.c", "void\nfd_fence_flush(")
     source += function(drm / "freedreno_pipe.c", "int\nfd_pipe_wait_timeout(")
+    flush = function(fd / "freedreno_fence.c", "static bool\nfence_flush(")
+    if "in_dt\n{\n#ifdef FD_WDDM" not in flush:
+        raise AssertionError("WDDM batch recording must remain inside the annotated fence_flush")
+    source += flush
     source += function(fd / "freedreno_fence.c", "bool\nfd_pipe_fence_finish(")
     source += function(drm / "freedreno_ringbuffer_sp.c", "static unsigned\nappend_submit_bo(")
+    source += function(drm / "freedreno_ringbuffer_sp.c", "static bool\nshould_defer(")
     source += BO_STUBS + function(drm / "freedreno_bo.c", "static int\nbo_sync(")
     source += "static void publish(struct pipe_fence_handle *fence, unsigned flags, int fencep) {\n"
     source += context.split("   if (fencep)\n", 1)[0] + "}\n" + TESTS
@@ -55,6 +63,10 @@ PRELUDE = r"""
 #include <string.h>
 #include <time.h>
 #define FD_WDDM 1
+#define in_dt
+#define fd_wddm_trace_begin() 0
+#define fd_wddm_trace_end(stage, start) ((void)(start))
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define PIPE_FLUSH_DEFERRED 1
 #define OS_TIMEOUT_INFINITE UINT64_MAX
 #define NSEC_PER_SEC 1000000000ULL
@@ -91,7 +103,7 @@ static int drmIoctl(int fd, unsigned long request, void *args) {
 #define simple_mtx_lock(p) assert(!(*(p))++)
 #define simple_mtx_unlock(p) assert(--(*(p)) == 0)
 struct util_queue_fence { int unused; };
-struct fd_device { struct fd_fence *deferred_submits_fence; int submit_lock; };
+struct fd_device { struct fd_fence *deferred_submits_fence; int submit_lock, deferred_cmds; };
 struct fd_fence {
    struct fd_pipe *pipe;
    struct util_queue_fence ready;
@@ -139,17 +151,20 @@ static int wait_gpu(struct fd_pipe *pipe, const struct fd_fence *f, uint64_t ns)
 }
 #define FD_WDDM_MAX_BOS 65536u
 struct fd_bo { unsigned nr_fences; struct fd_fence **fences; };
+struct fd_submit { struct fd_pipe *pipe; };
 struct fd_submit_sp {
-   struct fd_bo *inline_bos[32], *inline_suballoc_bos[16];
+   struct fd_submit base;
+   /* inline BO storage */
+   unsigned nr_bos, batch_bos;
    int build_error;
 };
+#define to_fd_submit_sp(s) ((struct fd_submit_sp *)(s))
 static struct fd_bo *fd_bo_ref(struct fd_bo *bo) { return bo; }
 """
 
 BO_STUBS = r"""
 #define FD_BO_PREP_FLUSH 8
 #define FD_BO_PREP_NOSYNC 4
-#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 static int fence_lock, refs;
 static struct fd_fence *fd_fence_ref_locked(struct fd_fence *f) {
    assert(fence_lock);
@@ -244,6 +259,15 @@ int main(void) {
    assert(!bo_sync(&bo, 1) && !refs);
 
    struct fd_submit_sp submit = {0};
+   submit.base.pipe = &pipe;
+   submit.nr_bos = 31;
+   submit.batch_bos = 64;
+   assert(should_defer(&submit.base));
+   submit.batch_bos++;
+   assert(!should_defer(&submit.base));
+   submit.batch_bos = 31;
+   dev.deferred_cmds = 129;
+   assert(!should_defer(&submit.base));
    struct fd_bo **bos = submit.inline_bos;
    unsigned n = 0, capacity = ARRAY_SIZE(submit.inline_bos);
    for (unsigned i = 0; i < FD_WDDM_MAX_BOS; i++)

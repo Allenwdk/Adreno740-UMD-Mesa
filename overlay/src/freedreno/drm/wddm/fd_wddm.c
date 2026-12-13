@@ -189,7 +189,10 @@ fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
       rc.NewPatchLocationListSize = k->telemPatchListSize;
 
       __atomic_store_n(&k->lastTelemQpc, now.QuadPart, __ATOMIC_RELAXED);
-      if (NT_SUCCESS(k->pfnRender(&rc))) {
+      int64_t start = fd_wddm_trace_begin();
+      NTSTATUS status = k->pfnRender(&rc);
+      fd_wddm_trace_end(FD_WDDM_TELEMETRY, start);
+      if (NT_SUCCESS(status)) {
          k->telemFailCount = 0;
          if (rc.pNewCommandBuffer) {
             k->telemCmdBuf = rc.pNewCommandBuffer;
@@ -262,7 +265,10 @@ fd_wddm_kmt_escape(void *ctx, void *data, unsigned size)
       return 0;
    if (!need_device && k->hDevice) {
       esc.hDevice = k->hDevice;
-      return NT_SUCCESS(k->pfnEscape(&esc)) ? 0 : -1;
+      int64_t start = fd_wddm_trace_begin();
+      NTSTATUS status = k->pfnEscape(&esc);
+      fd_wddm_trace_end(FD_WDDM_RETRY, start);
+      return NT_SUCCESS(status) ? 0 : -1;
    }
    return -1;
 }
@@ -447,8 +453,9 @@ fd_wddm_open_kmt(void)
       (PFND3DKMT_CREATECONTEXT)GetProcAddress(gdi32, "D3DKMTCreateContext");
    k->pfnDestroyContext =
       (PFND3DKMT_DESTROYCONTEXT)GetProcAddress(gdi32, "D3DKMTDestroyContext");
-   k->pfnRender =
-      (PFND3DKMT_RENDER)GetProcAddress(gdi32, "D3DKMTRender");
+   const char *telemetry = getenv("TOPAZ_KMT_TELEMETRY");
+   if (!telemetry || strcmp(telemetry, "0"))
+      k->pfnRender = (PFND3DKMT_RENDER)GetProcAddress(gdi32, "D3DKMTRender");
    {
       LARGE_INTEGER freq;
       if (QueryPerformanceFrequency(&freq))
@@ -620,51 +627,122 @@ fd_wddm_close(int fd)
    return 0;
 }
 
-/* Optional escape telemetry (TOPAZ_ESCLOG=1) */
-static unsigned esc_count[256];
+/* One producer, one executing and one pending job can coexist with
+ * both an active scanout and an older flip awaiting retirement. */
+unsigned
+fd_wddm_scanout_count(void)
+{
+   const char *n = getenv("TOPAZ_WSI_BUFFERS");
+   return n && !strcmp(n, "4") ? 4 : FD_WDDM_SCANOUT_SLOTS;
+}
+
+/* TOPAZ_ESCLOG=1. Record elapsed time outside the statistics lock. Keep
+ * vendor opcodes distinct from DRM ioctls with the same low byte. */
+struct wddm_stats {
+   unsigned count;
+   int64_t ticks, peak;
+};
+
+static struct wddm_stats ops[256 + 8], stages[FD_WDDM_STAGE_COUNT];
+static uint64_t submit_bos, submit_cmds, submit_in, submit_out;
 static ULONGLONG esc_t0;
 static int esc_log = -1;
 static SRWLOCK esc_stats_lock = SRWLOCK_INIT;
-static unsigned esc_new_sz[8][4];
 
-static void
-esc_stats_new(const void *data)
+int64_t
+fd_wddm_trace_begin(void)
 {
-   const struct drm_msm_gem_new *r = (const struct drm_msm_gem_new *)data;
-   unsigned c = r->size <= 4096 ? 0 : r->size <= 16384 ? 1 : r->size <= 65536 ? 2 : r->size <= 262144 ? 3 :
-                r->size <= 1048576 ? 4 : r->size <= 4194304 ? 5 : r->size <= 16777216 ? 6 : 7;
-   unsigned f = (r->flags & MSM_BO_CACHED_COHERENT) ? 1 : (r->flags & MSM_BO_CACHED) ? 2 : (r->flags & MSM_BO_UNCACHED) ? 3 : 0;
-   esc_new_sz[c][f]++;
+   int enabled = __atomic_load_n(&esc_log, __ATOMIC_RELAXED);
+   if (enabled < 0) {
+      const char *e = getenv("TOPAZ_ESCLOG");
+      enabled = e && e[0] == '1';
+      __atomic_store_n(&esc_log, enabled, __ATOMIC_RELAXED);
+   }
+   LARGE_INTEGER t;
+   return enabled && QueryPerformanceCounter(&t) ? t.QuadPart : 0;
 }
 
 static void
-esc_stats(unsigned nr, const void *data, unsigned size)
+record_time(struct wddm_stats *stats, int64_t elapsed)
 {
-   if (__atomic_load_n(&esc_log, __ATOMIC_RELAXED) == 0)
+   stats->count++;
+   stats->ticks += elapsed;
+   if (elapsed > stats->peak)
+      stats->peak = elapsed;
+}
+
+void
+fd_wddm_trace_end(enum fd_wddm_stage stage, int64_t start)
+{
+   LARGE_INTEGER end;
+   if (!start || !QueryPerformanceCounter(&end))
       return;
    AcquireSRWLockExclusive(&esc_stats_lock);
-   if (__atomic_load_n(&esc_log, __ATOMIC_RELAXED) < 0) {
-      const char *e = getenv("TOPAZ_ESCLOG");
-      __atomic_store_n(&esc_log, e && e[0] == '1', __ATOMIC_RELAXED);
-   }
-   if (!__atomic_load_n(&esc_log, __ATOMIC_RELAXED)) {
-      ReleaseSRWLockExclusive(&esc_stats_lock);
+   record_time(&stages[stage], end.QuadPart - start);
+   ReleaseSRWLockExclusive(&esc_stats_lock);
+}
+
+static void
+print_time(const struct wddm_stats *stats, double us)
+{
+   fprintf(stderr, "=%u/%.1f/%.1f", stats->count,
+           stats->ticks * us / stats->count, stats->peak * us);
+}
+
+static void
+esc_stats(unsigned nr, const void *data, unsigned size, int64_t start)
+{
+   LARGE_INTEGER end;
+   unsigned op = nr >= 0x1000 ? 256 + nr - 0x1000 : nr;
+   if (op >= sizeof(ops) / sizeof(ops[0]) || !QueryPerformanceCounter(&end))
       return;
+
+   AcquireSRWLockExclusive(&esc_stats_lock);
+   record_time(&ops[op], end.QuadPart - start);
+   if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT && data &&
+       size >= sizeof(struct drm_msm_gem_submit)) {
+      const struct drm_msm_gem_submit *req = data;
+      submit_bos += req->nr_bos;
+      submit_cmds += req->nr_cmds;
+      submit_in += req->nr_in_syncobjs;
+      submit_out += req->nr_out_syncobjs;
    }
-   if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW && data && size >= sizeof(struct drm_msm_gem_new))
-      esc_stats_new(data);
-   esc_count[nr & 0xff]++;
+
    ULONGLONG now = GetTickCount64();
    if (!esc_t0)
       esc_t0 = now;
    if (now - esc_t0 >= 1000) {
-      fprintf(stderr, "ESC/s:");
-      for (unsigned i = 0; i < 256; i++)
-         if (esc_count[i])
-            fprintf(stderr, " %02x=%u", i, esc_count[i]);
+      static const char *const names[] = {
+         "full", "producer", "present", "tearing", "telem", "flush",
+         "gmem", "sysmem", "nondraw", "ubwc0", "scanout0",
+         "glthread", "client", "acquire", "tu_submit", "retry",
+      };
+      _Static_assert(sizeof(names) / sizeof(names[0]) == FD_WDDM_STAGE_COUNT, "stage names");
+      LARGE_INTEGER freq;
+      QueryPerformanceFrequency(&freq);
+      double us = 1e6 / freq.QuadPart;
+      fprintf(stderr, "ESC %llums count/avg_us/max_us", (unsigned long long)(now - esc_t0));
+      for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+         if (ops[i].count) {
+            fprintf(stderr, " %02x", i < 256 ? i : i - 256 + 0x1000);
+            print_time(&ops[i], us);
+         }
+      }
+      for (unsigned i = 0; i < FD_WDDM_STAGE_COUNT; i++) {
+         if (stages[i].count) {
+            fprintf(stderr, " %s", names[i]);
+            print_time(&stages[i], us);
+         }
+      }
+      unsigned n = ops[DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT].count;
+      if (n)
+         fprintf(stderr, " avg_bos/cmds/in/out=%.1f/%.1f/%.2f/%.2f",
+                 (double)submit_bos / n, (double)submit_cmds / n,
+                 (double)submit_in / n, (double)submit_out / n);
       fprintf(stderr, "\n");
-      memset(esc_new_sz, 0, sizeof(esc_new_sz));
-      memset(esc_count, 0, sizeof(esc_count));
+      submit_bos = submit_cmds = submit_in = submit_out = 0;
+      memset(ops, 0, sizeof(ops));
+      memset(stages, 0, sizeof(stages));
       esc_t0 = now;
    }
    ReleaseSRWLockExclusive(&esc_stats_lock);
@@ -796,8 +874,6 @@ esc(int fd, unsigned nr, void *data, unsigned size)
       }
    }
 
-   esc_stats(nr, data, size);
-
    /* Stack-allocated 8-byte aligned escape packet (1040 B) eliminates UCRT heap lock
     * + calloc/free churn across concurrent DXVK/Turnip worker threads on every DRM ioctl.
     * Only initialize the 16-byte header + active payload instead of zeroing 1040 B per ioctl. */
@@ -817,7 +893,10 @@ esc(int fd, unsigned nr, void *data, unsigned size)
       sq_pkt->prio = fd_wddm_map_default_submitqueue_prio(sq_pkt->prio);
    }
 
+   int64_t start = fd_wddm_trace_begin();
    int ret = fn(ctx, &pkt.e, sizeof(pkt.e));
+   if (start)
+      esc_stats(nr, data, size, start);
    if (ret == 0) {
       ret = pkt.e.ret;
       if (size && data)

@@ -31,6 +31,19 @@ int fd_wddm_wait_scanout_idle_v2(int fd, uint32_t handle, uint32_t timeout_ms,
                                  uint32_t flags, uint64_t present_serial,
                                  uint32_t *out_result);
 int fd_wddm_has_scanout_v2(int fd);
+#define FD_WDDM_SCANOUT_SLOTS 5u
+unsigned fd_wddm_scanout_count(void);
+
+/* Optional per-process timings, shared by the two presentation paths. */
+enum fd_wddm_stage {
+   FD_WDDM_QUEUE_FULL, FD_WDDM_PRODUCER, FD_WDDM_PRESENT, FD_WDDM_TEARING,
+   FD_WDDM_TELEMETRY, FD_WDDM_FLUSH, FD_WDDM_GMEM, FD_WDDM_SYSMEM,
+   FD_WDDM_NONDRAW, FD_WDDM_UBWC, FD_WDDM_SCANOUT,
+   FD_WDDM_GLTHREAD, FD_WDDM_CLIENT, FD_WDDM_ACQUIRE, FD_WDDM_SUBMIT,
+   FD_WDDM_RETRY, FD_WDDM_STAGE_COUNT
+};
+int64_t fd_wddm_trace_begin(void);
+void fd_wddm_trace_end(enum fd_wddm_stage stage, int64_t start);
 #ifdef __cplusplus
 }
 #endif
