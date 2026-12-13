@@ -41,6 +41,8 @@ def main():
     source += flush
     source += function(fd / "freedreno_fence.c", "bool\nfd_pipe_fence_finish(")
     source += function(drm / "freedreno_ringbuffer_sp.c", "static unsigned\nappend_submit_bo(")
+    ring = (drm / "freedreno_ringbuffer_sp.c").read_text()
+    source += ring[ring.index("static unsigned merge_bo_budget"):ring.index("static bool\nshould_defer(")]
     source += function(drm / "freedreno_ringbuffer_sp.c", "static bool\nshould_defer(")
     source += BO_STUBS + function(drm / "freedreno_bo.c", "static int\nbo_sync(")
     source += "static void publish(struct pipe_fence_handle *fence, unsigned flags, int fencep) {\n"
@@ -49,10 +51,17 @@ def main():
         exe = Path(tmp) / "waits"
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Werror", "-pthread",
                         "-O2", "-x", "c", "-", "-o", exe], input=source, text=True, check=True)
-        subprocess.run([exe], check=True)
+        for value, expected in [(None, 160), ("1", 32), ("64", 64), ("240", 240),
+                                ("999", 512), ("-1", 32), ("42x", 160)]:
+            env = os.environ.copy()
+            env.pop("A740_FD_MERGE_BOS", None)
+            if value is not None:
+                env["A740_FD_MERGE_BOS"] = value
+            subprocess.run([exe, str(expected)], env=env, check=True)
 
 
 PRELUDE = r"""
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -67,6 +76,10 @@ PRELUDE = r"""
 #define fd_wddm_trace_begin() 0
 #define fd_wddm_trace_end(stage, start) ((void)(start))
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define CLAMP(x,lo,hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
+#define util_once_flag pthread_once_t
+#define UTIL_ONCE_FLAG_INIT PTHREAD_ONCE_INIT
+#define util_call_once pthread_once
 #define PIPE_FLUSH_DEFERRED 1
 #define OS_TIMEOUT_INFINITE UINT64_MAX
 #define NSEC_PER_SEC 1000000000ULL
@@ -185,7 +198,8 @@ static void *present(void *arg) {
    return NULL;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+   assert(argc == 2);
    struct drm_msm_timespec end;
    get_abs_timeout(&end, 0);
    assert(ComputeWaitMs(&end) == 0);
@@ -261,10 +275,15 @@ int main(void) {
    struct fd_submit_sp submit = {0};
    submit.base.pipe = &pipe;
    submit.nr_bos = 31;
-   submit.batch_bos = 64;
+   assert(ARRAY_SIZE(submit.inline_bos) == 64);
+   submit.batch_bos = atoi(argv[1]);
    assert(should_defer(&submit.base));
+   assert(!setenv("A740_FD_MERGE_BOS", "512", 1));
    submit.batch_bos++;
    assert(!should_defer(&submit.base));
+   submit.nr_bos = 30;
+   assert(should_defer(&submit.base));
+   submit.nr_bos = 31;
    submit.batch_bos = 31;
    dev.deferred_cmds = 129;
    assert(!should_defer(&submit.base));

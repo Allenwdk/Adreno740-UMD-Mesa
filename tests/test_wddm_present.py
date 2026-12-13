@@ -26,7 +26,18 @@ def main():
                  "vk_common_WaitForFences"):
         source += function(vk / "runtime/vk_fence.c", name)
     source += function(vk / "wsi/wsi_common.c", "wsi_wddm_take_binary")
+    source += function(wddm / "fd_wddm.c", "fd_wddm_wsi_buffer_count")
     source += function(wddm / "fd_wddm.c", "fd_wddm_scanout_count")
+    win32 = (vk / "wsi/wsi_common_win32.cpp").read_text()
+    start = win32.index("   unsigned num_images = create_info->minImageCount;")
+    source += next(line for line in win32.splitlines()
+                   if line.startswith("#define A740_WSI_SHELL_MAX_BUFFERS ")) + "\n"
+    source += """
+static unsigned images(int mode, unsigned count, bool sw) {
+   struct { unsigned minImageCount; } info = {count}, *create_info = &info;
+   struct { bool sw; } device = {sw}, *wsi_device = &device;
+"""
+    source += win32[start:win32.index("#else", start)] + "   return num_images;\n}\n"
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "present"
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall",
@@ -60,7 +71,10 @@ PRELUDE = r"""
 #define vk_drm_syncobj_copy_payloads 1
 #define vk_sync_reset(d,s) ((d)->reset_error)
 #define vk_sync_wait_many(d,n,w,f,t) (++many, (void)(f), (void)(w), VK_SUCCESS)
-#define getenv(k) option
+#define getenv(k) (assert(!strcmp((k), "TOPAZ_WSI_BUFFERS")), option)
+#define wsi_swapchain_get_present_mode(d,c) mode
+typedef enum { VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR,
+               VK_PRESENT_MODE_MAILBOX_KHR } VkPresentModeKHR;
 static const char *option;
 typedef int VkResult, VkBool32;
 typedef uint64_t VkPipelineStageFlags2;
@@ -100,11 +114,20 @@ int main(void) {
    struct vk_fence fence = {NULL, 0, {1, 0, 23}};
    VkFence list[] = {&fence, &fence};
    int r = -1;
-   assert(fd_wddm_scanout_count() == 5);
-   option = "4";
-   assert(fd_wddm_scanout_count() == 4);
-   option = "40";
-   assert(fd_wddm_scanout_count() == 5);
+   const struct { const char *value; unsigned vulkan, native; } cases[] = {
+      {NULL, 6, 5}, {"4", 4, 4}, {"5", 5, 5}, {"6", 6, 5}, {"7", 7, 5}, {"8", 8, 5},
+      {"", 6, 5}, {"3", 6, 5}, {"9", 6, 5}, {"40", 6, 5}, {"5x", 6, 5},
+   };
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      option = cases[i].value;
+      assert(fd_wddm_scanout_count() == cases[i].native);
+      assert(images(VK_PRESENT_MODE_IMMEDIATE_KHR, 2, false) == cases[i].vulkan);
+      assert(images(VK_PRESENT_MODE_MAILBOX_KHR, 2, false) == cases[i].vulkan);
+      assert(images(VK_PRESENT_MODE_MAILBOX_KHR, 10, false) == 10);
+      assert(images(VK_PRESENT_MODE_MAILBOX_KHR, 20, false) == 16);
+      assert(images(VK_PRESENT_MODE_FIFO_KHR, 2, false) == 3);
+      assert(images(VK_PRESENT_MODE_IMMEDIATE_KHR, 2, true) == 2);
+   }
 
    assert(wsi_wddm_take_binary(&d, &sem, &fence, &r) && r == VK_SUCCESS);
    assert(sem.permanent.syncobj == 23 && fence.permanent.syncobj == 17 && !pending);

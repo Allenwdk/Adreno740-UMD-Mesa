@@ -2178,6 +2178,16 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
         "      chain->d3d11.sc_flags = desc.Flags;\n"
         "      chain->d3d11.shell = shell;\n"
         "   }\n"
+        """   /* Apply the opt-in device setting after either creation or ResizeBuffers. */
+   const char *latency = getenv("TOPAZ_DXGI_LATENCY");
+   if (latency && latency[0] >= '1' && latency[0] <= '3' && !latency[1]) {
+      IDXGIDevice1 *dxgi = NULL;
+      if (SUCCEEDED(chain->d3d11.dev->QueryInterface(IID_PPV_ARGS(&dxgi))) && dxgi) {
+         (void)dxgi->SetMaximumFrameLatency((UINT)(latency[0] - '0'));
+         dxgi->Release();
+      }
+   }
+"""
         "   chain->d3d11.active = true;\n"
         "   wsi_win32_d3d11_async_start(chain, num_images);\n"
         '   if (fd_wddm_trace_begin())\n'
@@ -2605,7 +2615,7 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
         "   if (!wsi_device->sw) {\n"
         "      VkPresentModeKHR pm = wsi_swapchain_get_present_mode(wsi_device, create_info);\n"
         "      unsigned min_bufs = (pm == VK_PRESENT_MODE_IMMEDIATE_KHR ||\n"
-        "                           pm == VK_PRESENT_MODE_MAILBOX_KHR) ? fd_wddm_scanout_count() : 3u;\n"
+        "                           pm == VK_PRESENT_MODE_MAILBOX_KHR) ? fd_wddm_wsi_buffer_count() : 3u;\n"
         "      if (num_images < min_bufs)\n"
         "         num_images = min_bufs;\n"
         "      if (num_images > A740_WSI_SHELL_MAX_BUFFERS)\n"
@@ -3058,6 +3068,7 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
         "#include \"tu_rmv.h\"\n",
         "#include \"tu_rmv.h\"\n\n"
         "#ifdef FD_WDDM\n"
+        "#include <windows.h>\n"
         "/* Adreno 740 WDDM KMD DRM_MSM_VM_BIND ABI (kmd/src/msm_drm_k.h) */\n"
         "#define WDDM_MSM_VM_BIND_OP_MAP         1u\n"
         "#define WDDM_MSM_VM_BIND_OP_MAP_NULL    2u\n"
@@ -3112,6 +3123,66 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
         "      close(fd);\n"
         "#endif\n",
         "src/freedreno/vulkan/tu_knl_drm_msm.cc: use fd_wddm_close on msm_device_init error path",
+    )
+    replace_once(
+        root / "src/freedreno/vulkan/tu_device.h",
+        "   uint64_t fault_count;\n",
+        """   uint64_t fault_count;
+#ifdef FD_WDDM
+   uint64_t wddm_initial_fault_count;
+   uint64_t wddm_last_clean_ms;
+   bool wddm_cache_status;
+#endif
+""",
+        "Turnip: keep the WDDM status cache local to each device",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;\n",
+        """#ifdef FD_WDDM
+   dev->wddm_initial_fault_count = dev->fault_count;
+   dev->wddm_last_clean_ms = UINT64_MAX;
+   dev->wddm_cache_status = !debug_get_bool_option("TOPAZ_DISABLE_STATUS_CACHE", false);
+#endif
+   dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+""",
+        "Turnip: require a first status query even immediately after initialization",
+    )
+    msm_check = """   uint64_t last_fault_count = device->fault_count;
+   int ret = tu_drm_get_param(device->fd, MSM_PARAM_FAULTS, &device->fault_count);
+   if (ret != 0)
+      return vk_device_set_lost(&device->vk, "error getting GPU fault count: %d", ret);
+
+   if (last_fault_count != device->fault_count)
+      return vk_device_set_lost(&device->vk, "GPU faulted or hung");
+"""
+    replace_once(
+        tu_msm_cc,
+        msm_check,
+        """#ifdef FD_WDDM
+   /* A clean count must still match the device's initialization baseline.
+    * Query into a local so concurrent waiters cannot overwrite each other's
+    * results. Timestamp the start of the query to bound the reuse window.
+    */
+   const uint64_t now = GetTickCount64();
+   const uint64_t last = __atomic_load_n(&device->wddm_last_clean_ms, __ATOMIC_RELAXED);
+   const uint64_t faults = __atomic_load_n(&device->fault_count, __ATOMIC_RELAXED);
+   if (device->wddm_cache_status && last != UINT64_MAX && now - last < 16 &&
+       faults == device->wddm_initial_fault_count)
+      return vk_device_is_lost(&device->vk) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+
+   uint64_t current;
+   int ret = tu_drm_get_param(device->fd, MSM_PARAM_FAULTS, &current);
+   if (ret != 0)
+      return vk_device_set_lost(&device->vk, "error getting GPU fault count: %d", ret);
+   if (current != faults || current != device->wddm_initial_fault_count) {
+      __atomic_store_n(&device->fault_count, current, __ATOMIC_RELAXED);
+      return vk_device_set_lost(&device->vk, "GPU faulted or hung");
+   }
+   __atomic_store_n(&device->wddm_last_clean_ms, now, __ATOMIC_RELAXED);
+#else
+""" + msm_check + "#endif\n",
+        "Turnip: reuse clean WDDM fault checks for less than 16 ms",
     )
     replace_once(
         tu_msm_cc,

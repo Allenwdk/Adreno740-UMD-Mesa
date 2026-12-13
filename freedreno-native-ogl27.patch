@@ -355,10 +355,18 @@ index 3a243b6..c5cf0c4 100644
  #ifdef HAVE_VALGRIND
  #include <memcheck.h>
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
-index f18294c..bcd0068 100644
+index f18294c..fac1509 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
 +++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
-@@ -35,6 +35,31 @@ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
+@@ -14,6 +14,7 @@
+ #include "util/libsync.h"
+ #include "util/os_file.h"
+ #include "util/slab.h"
++#include "util/u_call_once.h"
+
+ #include "freedreno_ringbuffer_sp.h"
+
+@@ -35,6 +36,31 @@ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
                        enum fd_ringbuffer_flags flags);
  
  
@@ -390,7 +398,7 @@ index f18294c..bcd0068 100644
  static inline bool
  check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
  {
-@@ -53,7 +78,10 @@ check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool che
+@@ -53,7 +79,10 @@ check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool che
        } else if (unlikely(check)) {
           return false;
        } else {
@@ -402,7 +410,7 @@ index f18294c..bcd0068 100644
  
           _mesa_hash_table_insert_pre_hashed(
                 submit->suballoc_bo_table, hash, bo, (void *)(uintptr_t)idx);
-@@ -96,7 +124,10 @@ check_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
+@@ -96,7 +125,10 @@ check_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
        } else if (unlikely(check)) {
           return ~0;
        } else {
@@ -414,7 +422,7 @@ index f18294c..bcd0068 100644
  
           _mesa_hash_table_insert_pre_hashed(submit->bo_table, hash, bo,
                                              (void *)(uintptr_t)idx);
-@@ -210,9 +241,9 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
+@@ -210,9 +242,9 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
     for (unsigned i = 0; i < primary->u.nr_cmds; i++)
        fd_submit_append_bo(fd_submit, primary->u.cmds[i].ring_bo);
 
@@ -426,7 +434,7 @@ index f18294c..bcd0068 100644
     for (unsigned i = 0; i < fd_submit->nr_bos; i++) {
        fd_bo_add_fence(fd_submit->bos[i], out_fence);
        has_shared |= fd_submit->bos[i]->alloc_flags & FD_BO_SHARED;
-@@ -220,9 +251,9 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
+@@ -220,9 +252,9 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
     for (unsigned i = 0; i < fd_submit->nr_suballoc_bos; i++) {
        fd_bo_add_fence(fd_submit->suballoc_bos[i], out_fence);
     }
@@ -437,7 +445,7 @@ index f18294c..bcd0068 100644
     fd_submit->in_fence_fd = (in_fence_fd == -1) ?
           -1 : os_dupfd_cloexec(in_fence_fd);
 
-@@ -236,13 +267,30 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+@@ -236,13 +268,30 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
     struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
     struct fd_pipe *pipe = submit->pipe;
  
@@ -473,7 +481,7 @@ index f18294c..bcd0068 100644
 
     DEBUG_MSG("finish: %u", submit->fence);
  }
-@@ -305,13 +353,29 @@ flush_deferred_submits(struct fd_device *dev)
+@@ -305,14 +354,49 @@ flush_deferred_submits(struct fd_device *dev)
     }
  }
 
@@ -490,6 +498,22 @@ index f18294c..bcd0068 100644
 +   simple_mtx_unlock(&dev->submit_lock);
 +}
 +
++/* The merge policy is independent of the inline BO storage capacity. */
++static unsigned merge_bo_budget = 160;
++
++static void
++init_merge_bo_budget(void)
++{
++   const char *value = getenv("A740_FD_MERGE_BOS");
++   if (!value)
++      return;
++
++   char *end;
++   long budget = strtol(value, &end, 10);
++   if (end != value && !*end)
++      merge_bo_budget = CLAMP(budget, 32, 512);
++}
++
  static bool
  should_defer(struct fd_submit *submit)
  {
@@ -497,15 +521,20 @@ index f18294c..bcd0068 100644
 
 -   /* if too many bo's, it may not be worth the CPU cost of submit merging: */
 -   if (fd_submit->nr_bos > 30)
-+   /* Let a medium offscreen pass merge with its final scanout blit.
-+    * Limit the extra deferral to groups still within the inline BO budget.
-+    * The caller still kicks shared BOs and explicit output fences. */
-+   if (fd_submit->nr_bos > 30 &&
-+       fd_submit->batch_bos > ARRAY_SIZE(fd_submit->inline_bos))
-       return false;
+-      return false;
++   /* Keep small submits eligible as before. The caller still kicks
++    * shared BOs and explicit output fences.
++    */
++   if (fd_submit->nr_bos > 30) {
++      static util_once_flag once = UTIL_ONCE_FLAG_INIT;
++      util_call_once(&once, init_merge_bo_budget);
++      if (fd_submit->batch_bos > merge_bo_budget)
++         return false;
++   }
 
     /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k
-@@ -347,6 +411,21 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+     * cmds before we exceed the size of the ringbuffer, which results in
+@@ -347,6 +431,21 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
        flush_deferred_submits(dev);
     }
  
@@ -527,7 +556,7 @@ index f18294c..bcd0068 100644
     list_addtail(&fd_submit_ref(submit)->node, &dev->deferred_submits);
  
     if (!dev->deferred_submits_fence)
-@@ -359,6 +438,12 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+@@ -359,6 +458,12 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
        out_fence->use_fence_fd = true;
 
     bool has_shared = fd_submit_sp_flush_prep(submit, in_fence_fd, out_fence);
@@ -540,7 +569,7 @@ index f18294c..bcd0068 100644
 
     /* Having an in fence means it is explicit sync*/
     if ((in_fence_fd != -1) && !dev->disable_explicit_sync_heuristic)
-@@ -400,7 +485,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+@@ -400,7 +505,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
  {
     struct fd_device *dev = pipe->dev;
 
@@ -549,7 +578,7 @@ index f18294c..bcd0068 100644
        return;
 
     MESA_TRACE_FUNC();
-@@ -421,7 +506,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+@@ -421,7 +526,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
      * them to the kernel
      */
     pthread_mutex_lock(&flush_mtx);
@@ -558,7 +587,7 @@ index f18294c..bcd0068 100644
        pthread_cond_wait(&flush_cnd, &flush_mtx);
     }
     pthread_mutex_unlock(&flush_mtx);
-@@ -444,10 +529,12 @@ fd_submit_sp_destroy(struct fd_submit *submit)
+@@ -444,10 +549,12 @@ fd_submit_sp_destroy(struct fd_submit *submit)
     slab_destroy_child(&fd_submit->ring_pool);
 
     fd_bo_del_array(fd_submit->bos, fd_submit->nr_bos);
@@ -573,7 +602,7 @@ index f18294c..bcd0068 100644
 
     if (fd_submit->out_fence)
        fd_fence_del(fd_submit->out_fence);
-@@ -467,6 +554,10 @@ fd_submit_sp_new(struct fd_pipe *pipe, flush_submit_list_fn flush_submit_list)
+@@ -467,6 +574,10 @@ fd_submit_sp_new(struct fd_pipe *pipe, flush_submit_list_fn flush_submit_list)
     struct fd_submit_sp *fd_submit = calloc(1, sizeof(*fd_submit));
     struct fd_submit *submit;
 
@@ -759,7 +788,7 @@ index d2608a1..6f758f7 100644
     if (fd_submit->in_fence_fd != -1)
        close(fd_submit->in_fence_fd);
 diff --git a/src/freedreno/drm/wddm/fd_wddm.c b/src/freedreno/drm/wddm/fd_wddm.c
-index 256a0d9..1a063a9 100644
+index 210dfb8..3835ff1 100644
 --- a/src/freedreno/drm/wddm/fd_wddm.c
 +++ b/src/freedreno/drm/wddm/fd_wddm.c
 @@ -27,6 +27,7 @@
@@ -778,7 +807,7 @@ index 256a0d9..1a063a9 100644
     HMODULE gdi32;
     D3DKMT_HANDLE hAdapter;
     D3DKMT_HANDLE hDevice;
-@@ -312,6 +314,7 @@ fd_wddm_open_kmt(void)
+@@ -355,6 +357,7 @@ fd_wddm_open_kmt(void)
        return -1;
     }
  
@@ -786,7 +815,7 @@ index 256a0d9..1a063a9 100644
     D3DKMT_HANDLE matchedAdapter = 0;
     D3DKMT_HANDLE matchedDevice = 0;
  
-@@ -335,6 +338,7 @@ fd_wddm_open_kmt(void)
+@@ -378,6 +381,7 @@ fd_wddm_open_kmt(void)
                       if (NT_SUCCESS(pfnCreateDev(&cd))) {
                          if (fd_wddm_probe_adapter(pfnEscape, ha, cd.hDevice)) {
                             matchedAdapter = ha;
@@ -794,7 +823,7 @@ index 256a0d9..1a063a9 100644
                             matchedDevice = cd.hDevice;
                             continue;
                          }
-@@ -364,6 +368,7 @@ fd_wddm_open_kmt(void)
+@@ -407,6 +411,7 @@ fd_wddm_open_kmt(void)
              if (NT_SUCCESS(pfnCreateDev(&cd))) {
                 if (fd_wddm_probe_adapter(pfnEscape, oa.hAdapter, cd.hDevice)) {
                    matchedAdapter = oa.hAdapter;
@@ -802,7 +831,7 @@ index 256a0d9..1a063a9 100644
                    matchedDevice = cd.hDevice;
                 } else {
                    D3DKMT_DESTROYDEVICE dd = { cd.hDevice };
-@@ -395,6 +400,7 @@ fd_wddm_open_kmt(void)
+@@ -438,6 +443,7 @@ fd_wddm_open_kmt(void)
        return -1;
     }
     k->gdi32 = gdi32;
@@ -810,7 +839,7 @@ index 256a0d9..1a063a9 100644
     k->hAdapter = matchedAdapter;
     k->hDevice = matchedDevice;
     k->pfnEscape = pfnEscape;
-@@ -543,6 +549,36 @@ fd_wddm_detach(void *ctx)
+@@ -587,6 +593,36 @@ fd_wddm_detach(void *ctx)
     ReleaseSRWLockExclusive(&fds_lock);
  }
  
@@ -848,7 +877,7 @@ index 256a0d9..1a063a9 100644
  fd_wddm_close(int fd)
  {
 diff --git a/src/freedreno/drm/wddm/fd_wddm_compat.h b/src/freedreno/drm/wddm/fd_wddm_compat.h
-index f86dac3..73045fc 100644
+index 2e94e21..89ba113 100644
 --- a/src/freedreno/drm/wddm/fd_wddm_compat.h
 +++ b/src/freedreno/drm/wddm/fd_wddm_compat.h
 @@ -16,6 +16,8 @@ char *fd_wddm_strndup(const char *s, size_t n);
@@ -960,6 +989,47 @@ index e5ce65a..bdbc9e5 100644
  
     return crb;
  }
+diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
+index aa8bf9a..91c16cf 100644
+--- a/src/gallium/drivers/freedreno/freedreno_autotune.c
++++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
+@@ -7,6 +7,12 @@
+ #include "freedreno_batch.h"
+ #include "freedreno_util.h"
+
++#ifdef FD_WDDM
++#include "util/u_framebuffer.h"
++
++DEBUG_GET_ONCE_BOOL_OPTION(fd_smallpass_sysmem, "A740_FD_SMALLPASS_SYSMEM", true)
++#endif
++
+ /**
+  * Tracks, for a given batch key (which maps to a FBO/framebuffer state),
+  *
+@@ -177,6 +183,23 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+          return fallback_use_bypass(batch);
+    }
+
++#ifdef FD_WDDM
++   /* Avoid tiling large, short passes. Leave clear-only batches and
++    * traffic above a color read + write per draw to the normal tuner.
++    * Check the attachments too: fb->samples/layers can be zero.
++    */
++   if (batch->num_draws >= 1 && batch->num_draws < 5 &&
++       (uint64_t)pfb->width * pfb->height >= 3500000ULL &&
++       pfb->samples <= 1 && pfb->layers <= 1 &&
++       pfb->nr_cbufs == 1 && pfb->cbufs[0].texture &&
++       !(batch->gmem_reason & FD_GMEM_FB_READ) &&
++       batch->cost <= 2 * batch->num_draws &&
++       util_framebuffer_get_num_samples(pfb) == 1 &&
++       util_framebuffer_get_num_layers(pfb) == 1 &&
++       debug_get_option_fd_smallpass_sysmem())
++      return true;
++#endif
++
+    struct fd_batch_history *history = get_history(at, batch);
+    if (!history)
+       return fallback_use_bypass(batch);
 diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
 index e642299..2569a39 100644
 --- a/src/gallium/drivers/freedreno/freedreno_context.c

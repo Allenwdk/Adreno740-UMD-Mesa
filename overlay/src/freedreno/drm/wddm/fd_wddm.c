@@ -627,13 +627,20 @@ fd_wddm_close(int fd)
    return 0;
 }
 
-/* One producer, one executing and one pending job can coexist with
- * both an active scanout and an older flip awaiting retirement. */
+/* A Vulkan producer may acquire the next image at the start of a frame. */
+unsigned
+fd_wddm_wsi_buffer_count(void)
+{
+   const char *n = getenv("TOPAZ_WSI_BUFFERS");
+   return n && n[0] >= '4' && n[0] <= '8' && !n[1] ? (unsigned)(n[0] - '0') : 6u;
+}
+
+/* Native WGL has fixed-size per-slot arrays. */
 unsigned
 fd_wddm_scanout_count(void)
 {
-   const char *n = getenv("TOPAZ_WSI_BUFFERS");
-   return n && !strcmp(n, "4") ? 4 : FD_WDDM_SCANOUT_SLOTS;
+   unsigned count = fd_wddm_wsi_buffer_count();
+   return count < FD_WDDM_SCANOUT_SLOTS ? count : FD_WDDM_SCANOUT_SLOTS;
 }
 
 /* TOPAZ_ESCLOG=1. Record elapsed time outside the statistics lock. Keep

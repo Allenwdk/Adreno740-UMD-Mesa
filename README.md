@@ -69,9 +69,16 @@ Run `python3 tests/test_fd740_waits.py /tmp/mesa27-fd` after applying both overl
 
 Turnip and Zink queue one executing and one pending non-FIFO present. MAILBOX keeps DXGI order with `Present(0, 0)`. Set `TOPAZ_WSI_ASYNC_DEPTH=1` for a single outstanding job or `TOPAZ_WSI_SYNC_PRESENT=1` for synchronous presentation. V2 scanout waits use escape `0x1007`. Older KMDs provide only best-effort V1 retirement, so finite Vulkan acquires isolate blocking legacy waits on a worker.
 
-Phase 4 raises the non-FIFO Turnip minimum from four images to five. Native WGL uses the same five-slot ring. Set `TOPAZ_WSI_BUFFERS=4` before launch to restore the previous minimum and native count. A larger Vulkan request still wins up to the 16-slot shell limit. The extra 32-bit scanout image costs roughly 8 MiB at 1080p or 24 MiB at 3048×2032, before alignment.
+Turnip and Zink default to a six-image minimum for IMMEDIATE and MAILBOX. Native WGL keeps five slots. Set `TOPAZ_WSI_BUFFERS` to 4–8 before launch to change the Vulkan minimum and native count. Native WGL caps the count at five. Larger Vulkan requests still win up to the 16-slot shell limit. Each additional 32-bit scanout image costs roughly 8 MiB at 1080p or 24 MiB at 3048×2032, before alignment.
 
-Run `python3 tests/test_wddm_present.py /tmp/mesa27` on the applied Turnip tree to exercise private payload moves and single-fence completion caching. See [Phase 4 investigation and hardware checks](PHASE4.md) for the timing fields and comparison controls.
+| Phase 5 control | Behavior |
+| --- | --- |
+| `TOPAZ_DXGI_LATENCY=1`, `2` or `3` | Request a maximum frame latency on new and reused Turnip DXGI swapchains. Leave unset for the Windows default. |
+| `TOPAZ_DISABLE_STATUS_CACHE=1` | Query the GPU fault counter on every Turnip status check. By default, each device reuses clean checks for less than 16 ms while its fault count is unchanged. |
+| `A740_FD_SMALLPASS_SYSMEM=0` | Disable the native SYSMEM shortcut for eligible single-color, single-sample passes with 1–4 draws and at least 3,500,000 pixels. Clear-only passes and draws averaging more than two estimated attachment accesses per sample retain Mesa's normal policy. |
+| `A740_FD_MERGE_BOS` | Set the native submit merge budget. The default is 160 BOs, clamped to 32–512. Set 64 to compare with Phase 4. |
+
+Run `python3 tests/test_wddm_present.py /tmp/mesa27` on the applied Turnip tree to check buffer counts, private payload moves and single-fence completion caching. Run `python3 tests/test_phase5.py /tmp/mesa27-fd` with a C++17 compiler after applying both overlays to check the small-pass heuristic, device status cache and DXGI latency control.
 
 ## Contents
 
