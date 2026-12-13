@@ -674,7 +674,9 @@ fd_wddm_vidmm_evict_idle_locked(struct fd_wddm_kmt_ctx *k, uint64_t min_idle_ms,
       struct fd_wddm_vidmm_bo *batch_bos[64];
       uint32_t cnt = 0u;
       uint64_t batch_bytes = 0ULL;
-      for (uint32_t ci = 0u; ci < FD_WDDM_VIDMM_CHUNKS && cnt < 64u; ci++) {
+      for (uint32_t ci = 0u;
+           ci < FD_WDDM_VIDMM_CHUNKS && cnt < 64u && (evicted_bytes + batch_bytes < target_bytes);
+           ci++) {
          struct fd_wddm_vidmm_bo *chunk = k->vidmmChunks[ci];
          if (!chunk)
             continue;
@@ -723,7 +725,7 @@ fd_wddm_vidmm_idle_thread_proc(LPVOID arg)
          break;
       AcquireSRWLockExclusive(&k->residencyLock);
       if (InterlockedCompareExchange(&k->stopping, 0, 0) == 0)
-         (void)fd_wddm_vidmm_evict_idle_locked(k, 15000ULL, 64ULL * 1024ULL * 1024ULL);
+         (void)fd_wddm_vidmm_evict_idle_locked(k, 15000ULL, 256ULL * 1024ULL * 1024ULL);
       ReleaseSRWLockExclusive(&k->residencyLock);
    }
    return 0;
