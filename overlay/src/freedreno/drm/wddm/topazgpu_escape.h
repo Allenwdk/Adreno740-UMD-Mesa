@@ -99,8 +99,11 @@ struct topazgpu_escape {
 #define TOPAZGPU_ALLOC_STAGING  3
 #define TOPAZGPU_ALLOC_GDI      4
 #define TOPAZGPU_ALLOC_SYSMEM   5
+#define TOPAZGPU_ALLOC_VIDMM_BO 6
 #define TOPAZGPU_ALLOC_F_PRIMARY 0x1
 #define TOPAZGPU_ALLOC_F_D3D12   0x2
+#define TOPAZGPU_ALLOC_F_PRESENT 0x4
+#define TOPAZGPU_ALLOC_F_VIDMM_BO 0x8
 
 struct topazgpu_alloc {
    unsigned magic;
