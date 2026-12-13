@@ -1252,6 +1252,7 @@ def main() -> None:
         """#include "tu_device.h"
 
 #ifdef FD_WDDM
+extern "C" int tu_wsi_wddm_fd(VkDevice device);
 extern "C" int
 tu_wsi_wddm_fd(VkDevice device)
 {
