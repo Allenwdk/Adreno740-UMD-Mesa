@@ -840,22 +840,55 @@ fd_wddm_vidmm_make_resident_submit_locked(struct fd_wddm_kmt_ctx *k,
    return true;
 }
 
-/* Returns 0 on VidMm success, 1 to fall back to standard DRM_MSM_GEM_NEW escape, <0 on hard error */
+/* Returns 0 on VidMm (or direct WC) success, 1 to fall back to standard DRM_MSM_GEM_NEW escape, <0 on hard error */
 static int
 fd_wddm_vidmm_gem_new(int slot, struct fd_wddm_kmt_ctx *k, struct drm_msm_gem_new *gn)
 {
    if (!k || !k->vidmmReady || !gn)
       return 1;
-   if ((gn->flags & MSM_BO_SCANOUT) != 0u || tls_scanout_hint != 0)
+   if ((gn->flags & (MSM_BO_SCANOUT | TOPAZGPU_GEM_F_VIDMM_SHELL)) != 0u || tls_scanout_hint != 0)
       return 1;
    if (gn->size < k->vidmmMinBytes || gn->size > 0x20000000ULL)
       return 1;
 
    uint64_t aligned = (gn->size + 4095ULL) & ~4095ULL;
+
+   /* Step 1: Request a VidMm shell BO handle from KMD (or let KMD fulfill WC scanout directly in 1 call!) */
+   union {
+      struct topazgpu_escape e;
+      uint64_t align8;
+   } pkt;
+   struct drm_msm_gem_new req = *gn;
+   req.flags |= TOPAZGPU_GEM_F_VIDMM_SHELL;
+   pkt.e.magic = TOPAZGPU_ESC_MAGIC;
+   pkt.e.nr = DRM_COMMAND_BASE + DRM_MSM_GEM_NEW;
+   pkt.e.size = sizeof(req);
+   pkt.e.ret = 0;
+   memcpy(pkt.e.data, &req, sizeof(req));
+   if (fd_wddm_kmt_escape(k, &pkt.e, sizeof(pkt.e)) != 0 || pkt.e.ret != 0)
+      return 1;
+   memcpy(&req, pkt.e.data, sizeof(req));
+   if (req.handle == 0u || req.handle >= FD_WDDM_HANDLE_MAX)
+      return 1;
+
+   if ((req.flags & TOPAZGPU_GEM_F_VIDMM_SHELL) == 0u) {
+      /* KMD fulfilled this as a ready WC scanout BO directly (no VidMm needed!) */
+      gn->handle = req.handle;
+      AcquireSRWLockExclusive(&fds[slot].bo_meta_lock);
+      if (fds[slot].bo_size_kb && fds[slot].bo_madv_sent) {
+         fds[slot].bo_size_kb[req.handle] = (uint32_t)((aligned + 1023ULL) / 1024ULL);
+         fds[slot].bo_madv_sent[req.handle] = 0u;
+      }
+      ReleaseSRWLockExclusive(&fds[slot].bo_meta_lock);
+      return 0;
+   }
+
+   /* Step 2: Back shell BO handle with a real WDDM 2.7 dxgmms2 allocation (IN-only PrivateDriverData!) */
    struct topazgpu_alloc priv;
    memset(&priv, 0, sizeof(priv));
    priv.magic = TOPAZGPU_ALLOC_MAGIC;
    priv.kind = TOPAZGPU_ALLOC_VIDMM_BO;
+   priv.bo = req.handle;
    priv.size = (unsigned)aligned;
    priv.flags = TOPAZGPU_ALLOC_F_VIDMM_BO;
    priv.reserved[0] = gn->flags;
@@ -872,20 +905,19 @@ fd_wddm_vidmm_gem_new(int slot, struct fd_wddm_kmt_ctx *k, struct drm_msm_gem_ne
    ca.pAllocationInfo2 = &ai;
 
    NTSTATUS st = k->pfnCreateAllocation2(&ca);
-   if (!NT_SUCCESS(st) || !ai.hAllocation || priv.bo == 0u || priv.bo >= FD_WDDM_HANDLE_MAX || priv.reserved[1] == 0u) {
-      if (ai.hAllocation && k->pfnDestroyAllocation2) {
-         D3DKMT_HANDLE ha = ai.hAllocation;
-         A740_D3DKMT_DESTROYALLOCATION2 da;
-         memset(&da, 0, sizeof(da));
-         da.hDevice = k->hDevice;
-         da.phAllocationList = &ha;
-         da.AllocationCount = 1u;
-         (void)k->pfnDestroyAllocation2(&da);
-      }
-      return 1; /* Fall back cleanly (e.g. KMD returned STATUS_NOT_SUPPORTED for WC/scanout) */
+   if (!NT_SUCCESS(st) || !ai.hAllocation) {
+      /* Clean up unused shell handle and fall back */
+      struct drm_gem_close gc = { req.handle, 0 };
+      pkt.e.magic = TOPAZGPU_ESC_MAGIC;
+      pkt.e.nr = TOPAZGPU_NR_GEM_CLOSE;
+      pkt.e.size = sizeof(gc);
+      pkt.e.ret = 0;
+      memcpy(pkt.e.data, &gc, sizeof(gc));
+      (void)fd_wddm_kmt_escape(k, &pkt.e, sizeof(pkt.e));
+      return 1;
    }
 
-   /* Reserve WDDM GpuMmu VA without forcing residency yet (true lazy allocation!) */
+   /* Step 3: Reserve WDDM GpuMmu VA without forcing residency yet (true lazy allocation!) */
    A740_D3DDDI_MAPGPUVIRTUALADDRESS mg;
    memset(&mg, 0, sizeof(mg));
    mg.hPagingQueue = k->hPagingQueue;
@@ -894,6 +926,13 @@ fd_wddm_vidmm_gem_new(int slot, struct fd_wddm_kmt_ctx *k, struct drm_msm_gem_ne
    mg.Protection = 1ULL; /* Write=1 */
    st = k->pfnMapGpuVa(&mg);
    if (!NT_SUCCESS(st) && st != (NTSTATUS)0x00000103L /* STATUS_PENDING */) {
+      struct drm_gem_close gc = { req.handle, 0 };
+      pkt.e.magic = TOPAZGPU_ESC_MAGIC;
+      pkt.e.nr = TOPAZGPU_NR_GEM_CLOSE;
+      pkt.e.size = sizeof(gc);
+      pkt.e.ret = 0;
+      memcpy(pkt.e.data, &gc, sizeof(gc));
+      (void)fd_wddm_kmt_escape(k, &pkt.e, sizeof(pkt.e));
       D3DKMT_HANDLE ha = ai.hAllocation;
       A740_D3DKMT_DESTROYALLOCATION2 da;
       memset(&da, 0, sizeof(da));
@@ -905,7 +944,7 @@ fd_wddm_vidmm_gem_new(int slot, struct fd_wddm_kmt_ctx *k, struct drm_msm_gem_ne
    }
 
    AcquireSRWLockExclusive(&k->residencyLock);
-   struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, priv.bo, true);
+   struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, req.handle, true);
    if (vb) {
       vb->hAlloc = ai.hAllocation;
       vb->gpuVa = mg.VirtualAddress;
@@ -921,12 +960,12 @@ fd_wddm_vidmm_gem_new(int slot, struct fd_wddm_kmt_ctx *k, struct drm_msm_gem_ne
 
    AcquireSRWLockExclusive(&fds[slot].bo_meta_lock);
    if (fds[slot].bo_size_kb && fds[slot].bo_madv_sent) {
-      fds[slot].bo_size_kb[priv.bo] = (uint32_t)((aligned + 1023ULL) / 1024ULL);
-      fds[slot].bo_madv_sent[priv.bo] = 0u;
+      fds[slot].bo_size_kb[req.handle] = (uint32_t)((aligned + 1023ULL) / 1024ULL);
+      fds[slot].bo_madv_sent[req.handle] = 0u;
    }
    ReleaseSRWLockExclusive(&fds[slot].bo_meta_lock);
 
-   gn->handle = priv.bo;
+   gn->handle = req.handle;
    return 0;
 }
 
