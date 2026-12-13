@@ -27,6 +27,7 @@
 #endif
 #include <windows.h>
 #include <winternl.h>
+#include <limits.h>
 #include <d3dkmthk.h>
 
 #include "xf86drm.h"
@@ -48,7 +49,9 @@ struct fd_wddm_slot {
    fd_wddm_escape_fn escape;
    fd_wddm_cleanup_fn cleanup;
    void *ctx;
-   int refs;
+   int open_refs;
+   volatile LONG refs;
+   bool closing;
    volatile LONG scanout_v2; /* 0 unknown, 1 supported, -1 V1 only */
    /* Per-fd BO madvise metadata + per-slot lock so concurrent devices in one process
     * (e.g. DWM, Edge, Steam) NEVER collide on handle indices or contend on a global lock! */
@@ -59,6 +62,63 @@ struct fd_wddm_slot {
 
 static struct fd_wddm_slot fds[FD_WDDM_MAX];
 static SRWLOCK fds_lock = SRWLOCK_INIT;
+
+static int
+fd_wddm_slot_acquire(int fd, fd_wddm_escape_fn *out_fn, void **out_ctx)
+{
+   int i = fd - FD_WDDM_BASE;
+   if (i < 0 || i >= FD_WDDM_MAX)
+      return -1;
+   AcquireSRWLockShared(&fds_lock);
+   if (fds[i].closing || !fds[i].escape || InterlockedCompareExchange(&fds[i].refs, 0, 0) <= 0) {
+      ReleaseSRWLockShared(&fds_lock);
+      return -1;
+   }
+   InterlockedIncrement(&fds[i].refs);
+   if (out_fn)
+      *out_fn = fds[i].escape;
+   if (out_ctx)
+      *out_ctx = fds[i].ctx;
+   ReleaseSRWLockShared(&fds_lock);
+   return i;
+}
+
+static void
+fd_wddm_slot_release(int i)
+{
+   if (i < 0 || i >= FD_WDDM_MAX)
+      return;
+   if (InterlockedDecrement(&fds[i].refs) != 0)
+      return;
+
+   fd_wddm_cleanup_fn cleanup = NULL;
+   void *ctx = NULL;
+   uint32_t *sz = NULL;
+   uint8_t *mv = NULL;
+
+   AcquireSRWLockExclusive(&fds_lock);
+   if (InterlockedCompareExchange(&fds[i].refs, 0, 0) == 0 && fds[i].closing) {
+      fds[i].closing = false;
+      InterlockedExchange(&fds[i].scanout_v2, 0);
+      cleanup = fds[i].cleanup;
+      ctx = fds[i].ctx;
+      fds[i].escape = NULL;
+      fds[i].cleanup = NULL;
+      fds[i].ctx = NULL;
+      AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
+      sz = fds[i].bo_size_kb;
+      mv = fds[i].bo_madv_sent;
+      fds[i].bo_size_kb = NULL;
+      fds[i].bo_madv_sent = NULL;
+      ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
+   }
+   ReleaseSRWLockExclusive(&fds_lock);
+
+   free(sz);
+   free(mv);
+   if (cleanup)
+      cleanup(ctx);
+}
 
 static int
 fd_wddm_open_internal(fd_wddm_escape_fn escape, void *ctx, fd_wddm_cleanup_fn cleanup)
@@ -74,12 +134,14 @@ fd_wddm_open_internal(fd_wddm_escape_fn escape, void *ctx, fd_wddm_cleanup_fn cl
 
    AcquireSRWLockExclusive(&fds_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
-      if (fds[i].refs == 0) {
+      if (!fds[i].escape && !fds[i].closing && InterlockedCompareExchange(&fds[i].refs, 0, 0) == 0) {
          fds[i].escape = escape;
          fds[i].cleanup = cleanup;
          fds[i].ctx = ctx;
-         fds[i].refs = 1;
-         fds[i].scanout_v2 = 0;
+         fds[i].open_refs = 1;
+         fds[i].closing = false;
+         InterlockedExchange(&fds[i].refs, 1);
+         InterlockedExchange(&fds[i].scanout_v2, 0);
          fds[i].bo_size_kb = sz;
          fds[i].bo_madv_sent = mv;
          ret = FD_WDDM_BASE + i;
@@ -103,6 +165,7 @@ fd_wddm_open(fd_wddm_escape_fn escape, void *ctx)
 
 /* ---- Standalone GDI32 D3DKMT escape channel for Vulkan Turnip & OpenGL WGL ICDs ---- */
 struct fd_wddm_kmt_ctx {
+   LUID luid;
    HMODULE gdi32;
    D3DKMT_HANDLE hAdapter;
    D3DKMT_HANDLE hDevice;
@@ -355,6 +418,7 @@ fd_wddm_open_kmt(void)
       return -1;
    }
 
+   LUID luid = {0};
    D3DKMT_HANDLE matchedAdapter = 0;
    D3DKMT_HANDLE matchedDevice = 0;
 
@@ -378,6 +442,7 @@ fd_wddm_open_kmt(void)
                      if (NT_SUCCESS(pfnCreateDev(&cd))) {
                         if (fd_wddm_probe_adapter(pfnEscape, ha, cd.hDevice)) {
                            matchedAdapter = ha;
+                           luid = infos[i].AdapterLuid;
                            matchedDevice = cd.hDevice;
                            continue;
                         }
@@ -407,6 +472,7 @@ fd_wddm_open_kmt(void)
             if (NT_SUCCESS(pfnCreateDev(&cd))) {
                if (fd_wddm_probe_adapter(pfnEscape, oa.hAdapter, cd.hDevice)) {
                   matchedAdapter = oa.hAdapter;
+                  luid = oa.AdapterLuid;
                   matchedDevice = cd.hDevice;
                } else {
                   D3DKMT_DESTROYDEVICE dd = { cd.hDevice };
@@ -438,6 +504,7 @@ fd_wddm_open_kmt(void)
       return -1;
    }
    k->gdi32 = gdi32;
+   k->luid = luid;
    k->hAdapter = matchedAdapter;
    k->hDevice = matchedDevice;
    k->pfnEscape = pfnEscape;
@@ -481,26 +548,36 @@ fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
    if (out_size) *out_size = 0;
 
    int tmp_fd = -1;
+   int held_slot = -1;
    struct fd_wddm_kmt_ctx *k = NULL;
 
    if (fd >= FD_WDDM_BASE && fd < FD_WDDM_BASE + FD_WDDM_MAX) {
-      AcquireSRWLockShared(&fds_lock);
-      if (fds[fd - FD_WDDM_BASE].refs > 0 &&
-          fds[fd - FD_WDDM_BASE].escape == fd_wddm_kmt_escape) {
-         k = (struct fd_wddm_kmt_ctx *)fds[fd - FD_WDDM_BASE].ctx;
+      fd_wddm_escape_fn fn = NULL;
+      void *ctx = NULL;
+      int slot = fd_wddm_slot_acquire(fd, &fn, &ctx);
+      if (slot >= 0) {
+         if (fn == fd_wddm_kmt_escape) {
+            held_slot = slot;
+            k = (struct fd_wddm_kmt_ctx *)ctx;
+         } else {
+            fd_wddm_slot_release(slot);
+         }
       }
-      ReleaseSRWLockShared(&fds_lock);
    }
    if (!k) {
       tmp_fd = fd_wddm_open_kmt();
       if (tmp_fd < 0)
          return -1;
-      AcquireSRWLockShared(&fds_lock);
-      if (fds[tmp_fd - FD_WDDM_BASE].refs > 0)
-         k = (struct fd_wddm_kmt_ctx *)fds[tmp_fd - FD_WDDM_BASE].ctx;
-      ReleaseSRWLockShared(&fds_lock);
+      fd_wddm_escape_fn fn = NULL;
+      void *ctx = NULL;
+      int slot = fd_wddm_slot_acquire(tmp_fd, &fn, &ctx);
+      if (slot >= 0) {
+         held_slot = slot;
+         k = (struct fd_wddm_kmt_ctx *)ctx;
+      }
    }
    if (!k || !k->pfnQueryResourceInfo || !k->pfnOpenResource || !k->pfnDestroyAllocation) {
+      if (held_slot >= 0) fd_wddm_slot_release(held_slot);
       if (tmp_fd >= 0) fd_wddm_close(tmp_fd);
       return -1;
    }
@@ -511,6 +588,7 @@ fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
    qri.hGlobalShare = (D3DKMT_HANDLE)(uintptr_t)hGlobalShare;
    if (!NT_SUCCESS(k->pfnQueryResourceInfo(&qri)) || qri.NumAllocations == 0 ||
        qri.TotalPrivateDriverDataSize < sizeof(struct topazgpu_alloc)) {
+      if (held_slot >= 0) fd_wddm_slot_release(held_slot);
       if (tmp_fd >= 0) fd_wddm_close(tmp_fd);
       return -1;
    }
@@ -559,6 +637,7 @@ fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
    free(resPriv);
    free(totalPriv);
    free(openInfos);
+   if (held_slot >= 0) fd_wddm_slot_release(held_slot);
    if (tmp_fd >= 0) fd_wddm_close(tmp_fd);
    return rc;
 }
@@ -566,25 +645,53 @@ fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
 void
 fd_wddm_detach(void *ctx)
 {
+   int detached[FD_WDDM_MAX];
+   int count = 0;
+
    AcquireSRWLockExclusive(&fds_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
-      if (fds[i].refs > 0 && fds[i].ctx == ctx) {
-         fds[i].refs = 0;
-         InterlockedExchange(&fds[i].scanout_v2, 0);
-         fds[i].escape = NULL;
+      if (!fds[i].closing && fds[i].escape && fds[i].ctx == ctx &&
+          InterlockedCompareExchange(&fds[i].refs, 0, 0) > 0) {
+         fds[i].open_refs = 0;
+         fds[i].closing = true;
          fds[i].cleanup = NULL;
-         fds[i].ctx = NULL;
-         AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
-         uint32_t *sz = fds[i].bo_size_kb;
-         uint8_t *mv = fds[i].bo_madv_sent;
-         fds[i].bo_size_kb = NULL;
-         fds[i].bo_madv_sent = NULL;
-         ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
-         free(sz);
-         free(mv);
+         detached[count++] = i;
       }
    }
    ReleaseSRWLockExclusive(&fds_lock);
+
+   for (int k = 0; k < count; k++)
+      fd_wddm_slot_release(detached[k]);
+}
+
+int
+fd_wddm_ref(int fd)
+{
+   unsigned i = (unsigned)fd - FD_WDDM_BASE;
+   int result = -1;
+   AcquireSRWLockExclusive(&fds_lock);
+   if (i < FD_WDDM_MAX && !fds[i].closing && fds[i].open_refs > 0 && fds[i].open_refs < INT_MAX) {
+      fds[i].open_refs++;
+      result = fd;
+   }
+   ReleaseSRWLockExclusive(&fds_lock);
+   return result;
+}
+
+int
+fd_wddm_get_luid(int fd, unsigned long *low, long *high)
+{
+   unsigned i = (unsigned)fd - FD_WDDM_BASE;
+   int result = -1;
+   AcquireSRWLockShared(&fds_lock);
+   if (i < FD_WDDM_MAX && !fds[i].closing && fds[i].open_refs > 0 && fds[i].escape == fd_wddm_kmt_escape) {
+      struct fd_wddm_kmt_ctx *k = fds[i].ctx;
+      *low = k->luid.LowPart;
+      *high = k->luid.HighPart;
+      result = 0;
+   }
+   ReleaseSRWLockShared(&fds_lock);
+   return result;
 }
 
 int
@@ -594,36 +701,20 @@ fd_wddm_close(int fd)
    if (i < 0 || i >= FD_WDDM_MAX)
       return _close(fd);
 
-   fd_wddm_cleanup_fn cleanup = NULL;
-   void *ctx = NULL;
-   uint32_t *sz = NULL;
-   uint8_t *mv = NULL;
-
+   bool last_open = false;
    AcquireSRWLockExclusive(&fds_lock);
-   if (fds[i].refs <= 0) {
+   if (fds[i].closing || !fds[i].escape || fds[i].open_refs <= 0) {
       ReleaseSRWLockExclusive(&fds_lock);
       return -1;
    }
-   if (--fds[i].refs == 0) {
-      InterlockedExchange(&fds[i].scanout_v2, 0);
-      cleanup = fds[i].cleanup;
-      ctx = fds[i].ctx;
-      fds[i].escape = NULL;
-      fds[i].cleanup = NULL;
-      fds[i].ctx = NULL;
-      AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
-      sz = fds[i].bo_size_kb;
-      mv = fds[i].bo_madv_sent;
-      fds[i].bo_size_kb = NULL;
-      fds[i].bo_madv_sent = NULL;
-      ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
+   if (--fds[i].open_refs == 0) {
+      fds[i].closing = true;
+      last_open = true;
    }
    ReleaseSRWLockExclusive(&fds_lock);
 
-   free(sz);
-   free(mv);
-   if (cleanup)
-      cleanup(ctx);
+   if (last_open)
+      fd_wddm_slot_release(i);
    return 0;
 }
 
@@ -811,9 +902,14 @@ fd_wddm_map_default_submitqueue_prio(uint32_t requested_prio)
 static int
 esc(int fd, unsigned nr, void *data, unsigned size)
 {
-   int i = fd - FD_WDDM_BASE;
-   if (i < 0 || i >= FD_WDDM_MAX || size > TOPAZGPU_ESC_MAX_DATA)
+   if (size > TOPAZGPU_ESC_MAX_DATA)
       return -EINVAL;
+
+   fd_wddm_escape_fn fn = NULL;
+   void *ctx = NULL;
+   int i = fd_wddm_slot_acquire(fd, &fn, &ctx);
+   if (i < 0)
+      return (fd < FD_WDDM_BASE || fd >= FD_WDDM_BASE + FD_WDDM_MAX) ? -EINVAL : -EBADF;
 
    if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_MADVISE && size >= sizeof(struct drm_msm_gem_madvise)) {
       struct drm_msm_gem_madvise *ma = (struct drm_msm_gem_madvise *)data;
@@ -837,21 +933,11 @@ esc(int fd, unsigned nr, void *data, unsigned size)
          ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
          if (bypass) {
             ma->retained = 1;
+            fd_wddm_slot_release(i);
             return 0;
          }
       }
    }
-
-   fd_wddm_escape_fn fn = NULL;
-   void *ctx = NULL;
-   AcquireSRWLockShared(&fds_lock);
-   if (fds[i].refs > 0) {
-      fn = fds[i].escape;
-      ctx = fds[i].ctx;
-   }
-   ReleaseSRWLockShared(&fds_lock);
-   if (!fn)
-      return -EBADF;
 
    /* TopazGpu GemInfo(GET_OFFSET) returns handle << PAGE_SHIFT and
     * Mmap validates the handle, backing and purge state again. For a known
@@ -873,6 +959,7 @@ esc(int fd, unsigned nr, void *data, unsigned size)
             page_offset = (uint64_t)info->handle << 12;
             if (current > 0) {
                info->value = page_offset;
+               fd_wddm_slot_release(i);
                return 0;
             }
             if (!current)
@@ -955,6 +1042,7 @@ esc(int fd, unsigned nr, void *data, unsigned size)
    } else {
       ret = -EIO;
    }
+   fd_wddm_slot_release(i);
    return ret;
 }
 
@@ -1039,7 +1127,8 @@ fd_wddm_pick_escape_fd(int fd, int *out_tmp_fd)
    int chosen = -1;
    AcquireSRWLockShared(&fds_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
-      if (fds[i].refs > 0 && fds[i].escape != NULL) {
+      if (!fds[i].closing && fds[i].escape != NULL &&
+          InterlockedCompareExchange(&fds[i].refs, 0, 0) > 0) {
          chosen = FD_WDDM_BASE + i;
          break;
       }
@@ -1430,7 +1519,8 @@ munmap(void *addr, size_t length)
 
    AcquireSRWLockShared(&fds_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
-      if (fds[i].refs > 0 && fds[i].escape != NULL)
+      if (!fds[i].closing && fds[i].escape != NULL &&
+          InterlockedCompareExchange(&fds[i].refs, 0, 0) > 0)
          open_fds[n++] = FD_WDDM_BASE + i;
    }
    ReleaseSRWLockShared(&fds_lock);
