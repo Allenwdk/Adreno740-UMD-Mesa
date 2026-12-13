@@ -1,3 +1,196 @@
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index 6eda810..6314b77 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -488,22 +488,51 @@ fd_bo_fini_common(struct fd_bo *bo)
+    free(bo);
+ }
+
+-static void
+-bo_flush(struct fd_bo *bo)
++/* Snapshot once, with no variable-size stack frame. Drop fence_lock
++ * before acquiring submit_lock or waiting on the kernel. */
++static int
++bo_sync(struct fd_bo *bo, uint32_t op)
+ {
+-   MESA_TRACE_FUNC();
++   struct fd_fence *local[4];
++   struct fd_fence **fences = local;
++   int error = 0;
+
+    simple_mtx_lock(&fence_lock);
+    unsigned nr = bo->nr_fences;
+-   struct fd_fence *fences[nr];
++   if (nr > ARRAY_SIZE(local)) {
++      fences = malloc(nr * sizeof(*fences));
++      if (!fences) {
++         simple_mtx_unlock(&fence_lock);
++         return -ENOMEM;
++      }
++   }
+    for (unsigned i = 0; i < nr; i++)
+       fences[i] = fd_fence_ref_locked(bo->fences[i]);
+    simple_mtx_unlock(&fence_lock);
+
+    for (unsigned i = 0; i < nr; i++) {
+-      fd_fence_flush(fences[i]);
+-      fd_fence_del(fences[i]);
++      struct fd_fence *f = fences[i];
++      int ret = 0;
++      if (op == FD_BO_PREP_FLUSH) {
++         fd_fence_flush(f);
++         ret = p_atomic_read(&f->submit_done) ? f->submit_error : -EIO;
++      } else if (op & FD_BO_PREP_NOSYNC) {
++         /* Shared BOs have UNKNOWN state. Don't turn NOSYNC into a
++          * blocking userspace wait before the kernel's busy check. */
++         ret = p_atomic_read(&f->submit_done) ?
++            fd_pipe_wait_timeout(f->pipe, f, 0) : -EBUSY;
++         if (ret == -ETIMEDOUT)
++            ret = -EBUSY;
++      } else {
++         ret = fd_fence_wait(f);
++      }
++      if (!error)
++         error = ret;
++      fd_fence_del(f);
+    }
++   if (fences != local)
++      free(fences);
++   return error;
+ }
+
+ int
+@@ -528,9 +557,11 @@ fd_bo_get_name(struct fd_bo *bo, uint32_t *name)
+       simple_mtx_unlock(&table_lock);
+       bo->bo_reuse = NO_CACHE;
+       bo->alloc_flags |= FD_BO_SHARED;
+-      bo_flush(bo);
+    }
+
++   int error = bo_sync(bo, FD_BO_PREP_FLUSH);
++   if (error)
++      return error;
+    *name = bo->name;
+
+    return 0;
+@@ -543,8 +574,7 @@ fd_bo_handle(struct fd_bo *bo)
+       return 0;
+    bo->bo_reuse = NO_CACHE;
+    bo->alloc_flags |= FD_BO_SHARED;
+-   bo_flush(bo);
+-   return bo->handle;
++   return bo_sync(bo, FD_BO_PREP_FLUSH) ? 0 : bo->handle;
+ }
+
+ int
+@@ -576,7 +606,10 @@ fd_bo_dmabuf(struct fd_bo *bo)
+
+    bo->bo_reuse = NO_CACHE;
+    bo->alloc_flags |= FD_BO_SHARED;
+-   bo_flush(bo);
++   if (bo_sync(bo, FD_BO_PREP_FLUSH)) {
++      close(ret);
++      return -1;
++   }
+
+    return ret;
+ }
+@@ -690,46 +723,23 @@ fd_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op)
+
+    MESA_TRACE_FUNC();
+
+-   if (op & (FD_BO_PREP_NOSYNC | FD_BO_PREP_FLUSH)) {
+-      if (op & FD_BO_PREP_FLUSH)
+-         bo_flush(bo);
+-
+-      /* If we have *only* been asked to flush, then we aren't really
+-       * interested about whether shared buffers are busy, so avoid
+-       * the kernel ioctl.
+-       */
+-      if ((state == FD_BO_STATE_BUSY) ||
+-          (op == FD_BO_PREP_FLUSH))
++   if (op & FD_BO_PREP_FLUSH) {
++      int ret = bo_sync(bo, FD_BO_PREP_FLUSH);
++      if (ret)
++         return ret;
++      if (state == FD_BO_STATE_BUSY || op == FD_BO_PREP_FLUSH)
+          return -EBUSY;
++      op &= ~FD_BO_PREP_FLUSH;
++   } else if ((op & FD_BO_PREP_NOSYNC) && state == FD_BO_STATE_BUSY) {
++      return -EBUSY;
+    }
+
+-   /* In case the bo is referenced by a deferred submit, flush up to the
+-    * required fence now:
+-    */
+-   bo_flush(bo);
+-
+-   /* FD_BO_PREP_FLUSH is purely a frontend flag, and is not seen/handled
+-    * by backend or kernel:
+-    */
+-   op &= ~FD_BO_PREP_FLUSH;
+-
++   /* Blocking waits kick their own deferred submit. */
+    if (!op)
+       return 0;
+-
+-   /* Wait on fences.. first grab a reference under the fence lock, and then
+-    * wait and drop ref.
+-    */
+-   simple_mtx_lock(&fence_lock);
+-   unsigned nr = bo->nr_fences;
+-   struct fd_fence *fences[nr];
+-   for (unsigned i = 0; i < nr; i++)
+-      fences[i] = fd_fence_ref_locked(bo->fences[i]);
+-   simple_mtx_unlock(&fence_lock);
+-
+-   for (unsigned i = 0; i < nr; i++) {
+-      fd_fence_wait(fences[i]);
+-      fd_fence_del(fences[i]);
+-   }
++   int error = bo_sync(bo, op);
++   if (error)
++      return error;
+
+    /* expire completed fences */
+    fd_bo_state(bo);
+diff --git a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+index 1e32014..f6beb18 100644
+--- a/src/freedreno/drm/freedreno_bo_cache.c
++++ b/src/freedreno/drm/freedreno_bo_cache.c
+@@ -217,15 +217,19 @@ find_in_bucket(struct fd_bo_bucket *bucket, uint32_t flags)
+     * NOTE that intel takes ALLOC_FOR_RENDER bo's from the list tail
+     * (MRU, since likely to be in GPU cache), rather than head (LRU)..
+     */
++   /* A busy head from another context need not stall the bucket.
++    * Bound extra probes, and don't take fence_lock for mismatched BOs. */
++   unsigned busy = 0;
+    foreach_bo (entry, &bucket->list) {
+-      if (fd_bo_state(entry) != FD_BO_STATE_IDLE) {
+-         break;
+-      }
+-      if (entry->alloc_flags == flags) {
++      if (entry->alloc_flags != flags)
++         continue;
++      if (fd_bo_state(entry) == FD_BO_STATE_IDLE) {
+          bo = entry;
+          bo_remove_from_bucket(bucket, bo);
+          break;
+       }
++      if (++busy == 4)
++         break;
+    }
+
+    return bo;
+@@ -262,6 +266,8 @@ retry:
+          }
+          p_atomic_set(&bo->refcnt, 1);
+          bo->reloc_flags = FD_RELOC_FLAGS_INIT;
++         /* A successful retry must also release any purged entries. */
++         fd_bo_del_list_nocache(&freelist);
+          BO_CACHE_INC(bucket, hits);
+          fd_alloc_log(bo, FD_ALLOC_CACHE, FD_ALLOC_ACTIVE);
+          return bo;
 diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
 index 6c64e64..95ab3bd 100644
 --- a/src/freedreno/drm/freedreno_device.c
@@ -44,18 +237,19 @@ index 6c64e64..95ab3bd 100644
     free(dev);
  }
 diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
-index 4f96c15..118f923 100644
+index 4f96c15..8038a3e 100644
 --- a/src/freedreno/drm/freedreno_drmif.h
 +++ b/src/freedreno/drm/freedreno_drmif.h
-@@ -98,6 +98,7 @@ struct fd_fence {
+@@ -98,6 +98,8 @@ struct fd_fence {
      */
     struct util_queue_fence ready;
  
++   int submit_done;    /* acquire before reading the final ufence/kfence */
 +   int submit_error;   /* published by the submit worker before ready */
     uint32_t kfence;     /* kernel fence */
     uint32_t ufence;     /* userspace fence */
  
-@@ -223,7 +224,7 @@ struct fd_bo {
+@@ -223,7 +225,7 @@ struct fd_bo {
        NO_CACHE = 0,
        BO_CACHE = 1,
        RING_CACHE = 2,
@@ -65,21 +259,48 @@ index 4f96c15..118f923 100644
     /* Most recent index in submit's bo table, used to optimize the common
      * case where a bo is used many times in the same submit.
 diff --git a/src/freedreno/drm/freedreno_pipe.c b/src/freedreno/drm/freedreno_pipe.c
-index 53b7228..66e085c 100644
+index 53b7228..bd9d64f 100644
 --- a/src/freedreno/drm/freedreno_pipe.c
 +++ b/src/freedreno/drm/freedreno_pipe.c
-@@ -175,13 +175,24 @@ int
+@@ -8,6 +8,7 @@
+
+ #include "freedreno_drmif.h"
+ #include "freedreno_priv.h"
++#include "util/os_time.h"
+
+ /**
+  * priority of zero is highest priority, and higher numeric values are
+@@ -175,13 +176,43 @@ int
  fd_pipe_wait_timeout(struct fd_pipe *pipe, const struct fd_fence *fence,
                       uint64_t timeout)
  {
 +#ifdef FD_WDDM
-+   /* A later GPU fence may pass a failed submission's userspace value. */
-+   if (!timeout && fd_fence_after(fence->ufence, pipe->control->fence))
-+      return -ETIMEDOUT;
-+   fd_pipe_flush(pipe, fence->ufence);
-+   util_queue_fence_wait((struct util_queue_fence *)&fence->ready);
++   /* ready starts signalled, even before a deferred submit is queued.
++    * A poll must kick that submit, but must not wait on a worker or GPU.
++    * A later GPU write must never mask a failed submission. */
++   if (!p_atomic_read(&fence->submit_done)) {
++      uint64_t start = timeout && timeout != UINT64_MAX ? os_time_get_nano() : 0;
++      fd_fence_sp_kick(fence);
++      if (!p_atomic_read(&fence->submit_done)) {
++         if (!timeout)
++            return -ETIMEDOUT;
++         struct util_queue_fence *ready = (struct util_queue_fence *)&fence->ready;
++         if (timeout >= INT64_MAX - start)
++            util_queue_fence_wait(ready);
++         else if (!util_queue_fence_wait_timeout(ready, start + timeout))
++            return -ETIMEDOUT;
++         if (!p_atomic_read(&fence->submit_done))
++            return -EIO;
++      }
++      if (start) {
++         uint64_t elapsed = os_time_get_nano() - start;
++         timeout = elapsed < timeout ? timeout - elapsed : 0;
++      }
++   }
 +   if (fence->submit_error)
 +      return fence->submit_error;
++   if (!fence->kfence && fd_fence_after(fence->ufence, pipe->control->fence))
++      return -EIO;
 +#endif
     if (!fd_fence_after(fence->ufence, pipe->control->fence))
        return 0;
@@ -93,11 +314,36 @@ index 53b7228..66e085c 100644
  
     return pipe->funcs->wait(pipe, fence, timeout);
  }
+@@ -282,7 +313,15 @@ fd_fence_flush(struct fd_fence *f)
+     * TODO we could simplify this to remove the flush_sync part of
+     * fd_pipe_sp_flush() and just rely on the util_queue_fence_wait()
+     */
++#ifdef FD_WDDM
++   if (p_atomic_read(&f->submit_done))
++      return;
++   fd_fence_sp_kick(f);
++   if (p_atomic_read(&f->submit_done))
++      return;
++#else
+    fd_pipe_flush(f->pipe, f->ufence);
++#endif
+    util_queue_fence_wait(&f->ready);
+ }
+
 diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
-index 3a243b6..5f540e9 100644
+index 3a243b6..c5cf0c4 100644
 --- a/src/freedreno/drm/freedreno_priv.h
 +++ b/src/freedreno/drm/freedreno_priv.h
-@@ -496,8 +496,8 @@ bool fd_dbg(void);
+@@ -369,6 +369,8 @@ struct fd_pipe {
+    const struct fd_pipe_funcs *funcs;
+ };
+
++void fd_fence_sp_kick(const struct fd_fence *fence);
++
+ uint32_t fd_pipe_emit_fence(struct fd_pipe *pipe, struct fd_ringbuffer *ring);
+
+ static inline void
+@@ -496,8 +498,8 @@ bool fd_dbg(void);
        mesa_loge("%s:%d: " fmt, __func__, __LINE__, ##__VA_ARGS__);             \
     } while (0)
  
@@ -109,10 +355,10 @@ index 3a243b6..5f540e9 100644
  #ifdef HAVE_VALGRIND
  #include <memcheck.h>
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
-index f18294c..98d7359 100644
+index f18294c..04b3434 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
 +++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
-@@ -35,6 +35,28 @@ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
+@@ -35,6 +35,31 @@ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
                        enum fd_ringbuffer_flags flags);
  
  
@@ -125,12 +371,15 @@ index f18294c..98d7359 100644
 +      return UINT32_MAX;
 +   }
 +   if (*count == *capacity) {
-+      unsigned size = *capacity ? *capacity * 2 : 16;
-+      struct fd_bo **grown = realloc(*bos, size * sizeof(*grown));
++      unsigned size = *capacity * 2;
++      bool spill = *bos == submit->inline_bos || *bos == submit->inline_suballoc_bos;
++      struct fd_bo **grown = realloc(spill ? NULL : *bos, size * sizeof(*grown));
 +      if (!grown) {
 +         submit->build_error = -ENOMEM;
 +         return UINT32_MAX;
 +      }
++      if (spill)
++         memcpy(grown, *bos, *count * sizeof(*grown));
 +      *bos = grown;
 +      *capacity = size;
 +   }
@@ -141,7 +390,7 @@ index f18294c..98d7359 100644
  static inline bool
  check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
  {
-@@ -53,7 +75,10 @@ check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool che
+@@ -53,7 +78,10 @@ check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool che
        } else if (unlikely(check)) {
           return false;
        } else {
@@ -153,7 +402,7 @@ index f18294c..98d7359 100644
  
           _mesa_hash_table_insert_pre_hashed(
                 submit->suballoc_bo_table, hash, bo, (void *)(uintptr_t)idx);
-@@ -96,7 +121,10 @@ check_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
+@@ -96,7 +124,10 @@ check_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
        } else if (unlikely(check)) {
           return ~0;
        } else {
@@ -165,13 +414,37 @@ index f18294c..98d7359 100644
  
           _mesa_hash_table_insert_pre_hashed(submit->bo_table, hash, bo,
                                              (void *)(uintptr_t)idx);
-@@ -236,7 +264,17 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+@@ -210,9 +241,9 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
+    for (unsigned i = 0; i < primary->u.nr_cmds; i++)
+       fd_submit_append_bo(fd_submit, primary->u.cmds[i].ring_bo);
+
+-   out_fence->ufence = submit->fence;
+-
+    simple_mtx_lock(&fence_lock);
++   /* BO cleanup also reads this shared deferred fence under fence_lock. */
++   out_fence->ufence = submit->fence;
+    for (unsigned i = 0; i < fd_submit->nr_bos; i++) {
+       fd_bo_add_fence(fd_submit->bos[i], out_fence);
+       has_shared |= fd_submit->bos[i]->alloc_flags & FD_BO_SHARED;
+@@ -220,9 +251,9 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
+    for (unsigned i = 0; i < fd_submit->nr_suballoc_bos; i++) {
+       fd_bo_add_fence(fd_submit->suballoc_bos[i], out_fence);
+    }
++   fd_submit->out_fence = fd_fence_ref_locked(out_fence);
+    simple_mtx_unlock(&fence_lock);
+
+-   fd_submit->out_fence   = fd_fence_ref(out_fence);
+    fd_submit->in_fence_fd = (in_fence_fd == -1) ?
+          -1 : os_dupfd_cloexec(in_fence_fd);
+
+@@ -236,13 +267,30 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
     struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
     struct fd_pipe *pipe = submit->pipe;
  
 -   fd_submit->flush_submit_list(&fd_submit->submit_list);
 +   int ret = fd_submit->flush_submit_list(&fd_submit->submit_list);
 +   fd_submit->out_fence->submit_error = ret;
++   p_atomic_set(&fd_submit->out_fence->submit_done, 1);
 +   if (ret) {
 +      /* An early allocation failure can leave deferred references unmerged. */
 +      foreach_submit_safe (pending, &fd_submit->submit_list) {
@@ -182,9 +455,45 @@ index f18294c..98d7359 100644
 +      }
 +   }
  
-    pthread_mutex_lock(&flush_mtx);
+-   pthread_mutex_lock(&flush_mtx);
++   /* Synchronous MSM submits already hold submit_lock and have no
++    * flush_cnd waiters. Avoid the process-wide mutex and wakeup. */
++   bool threaded = fd_device_threaded_submit(pipe->dev);
++   if (threaded)
++      pthread_mutex_lock(&flush_mtx);
     assert(fd_fence_before(pipe->last_submit_fence, fd_submit->base.fence));
-@@ -347,6 +385,21 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+-   pipe->last_submit_fence = fd_submit->base.fence;
+-   pthread_cond_broadcast(&flush_cnd);
+-   pthread_mutex_unlock(&flush_mtx);
++   p_atomic_set(&pipe->last_submit_fence, fd_submit->base.fence);
++   if (threaded) {
++      pthread_cond_broadcast(&flush_cnd);
++      pthread_mutex_unlock(&flush_mtx);
++   }
+
+    DEBUG_MSG("finish: %u", submit->fence);
+ }
+@@ -305,6 +353,19 @@ flush_deferred_submits(struct fd_device *dev)
+    }
+ }
+
++/* A deferred fd_fence is shared by the entire merge group. Its ufence
++ * can advance until the group is detached. Match by identity under the
++ * submit lock, so a late waiter never kicks the next frame's group. */
++void
++fd_fence_sp_kick(const struct fd_fence *fence)
++{
++   struct fd_device *dev = fence->pipe->dev;
++   simple_mtx_lock(&dev->submit_lock);
++   if (dev->deferred_submits_fence == fence)
++      flush_deferred_submits(dev);
++   simple_mtx_unlock(&dev->submit_lock);
++}
++
+ static bool
+ should_defer(struct fd_submit *submit)
+ {
+@@ -347,6 +408,21 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
        flush_deferred_submits(dev);
     }
  
@@ -206,7 +515,7 @@ index f18294c..98d7359 100644
     list_addtail(&fd_submit_ref(submit)->node, &dev->deferred_submits);
  
     if (!dev->deferred_submits_fence)
-@@ -359,6 +412,12 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+@@ -359,6 +435,12 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
        out_fence->use_fence_fd = true;
 
     bool has_shared = fd_submit_sp_flush_prep(submit, in_fence_fd, out_fence);
@@ -219,11 +528,55 @@ index f18294c..98d7359 100644
 
     /* Having an in fence means it is explicit sync*/
     if ((in_fence_fd != -1) && !dev->disable_explicit_sync_heuristic)
+@@ -400,7 +482,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+ {
+    struct fd_device *dev = pipe->dev;
+
+-   if (!fd_fence_before(pipe->last_submit_fence, fence))
++   if (!fd_fence_before(p_atomic_read(&pipe->last_submit_fence), fence))
+       return;
+
+    MESA_TRACE_FUNC();
+@@ -421,7 +503,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+     * them to the kernel
+     */
+    pthread_mutex_lock(&flush_mtx);
+-   while (fd_fence_before(pipe->last_submit_fence, fence)) {
++   while (fd_fence_before(p_atomic_read(&pipe->last_submit_fence), fence)) {
+       pthread_cond_wait(&flush_cnd, &flush_mtx);
+    }
+    pthread_mutex_unlock(&flush_mtx);
+@@ -444,10 +526,12 @@ fd_submit_sp_destroy(struct fd_submit *submit)
+    slab_destroy_child(&fd_submit->ring_pool);
+
+    fd_bo_del_array(fd_submit->bos, fd_submit->nr_bos);
+-   free(fd_submit->bos);
++   if (fd_submit->bos != fd_submit->inline_bos)
++      free(fd_submit->bos);
+
+    fd_bo_del_array(fd_submit->suballoc_bos, fd_submit->nr_suballoc_bos);
+-   free(fd_submit->suballoc_bos);
++   if (fd_submit->suballoc_bos != fd_submit->inline_suballoc_bos)
++      free(fd_submit->suballoc_bos);
+
+    if (fd_submit->out_fence)
+       fd_fence_del(fd_submit->out_fence);
+@@ -467,6 +551,10 @@ fd_submit_sp_new(struct fd_pipe *pipe, flush_submit_list_fn flush_submit_list)
+    struct fd_submit_sp *fd_submit = calloc(1, sizeof(*fd_submit));
+    struct fd_submit *submit;
+
++   fd_submit->bos = fd_submit->inline_bos;
++   fd_submit->max_bos = ARRAY_SIZE(fd_submit->inline_bos);
++   fd_submit->suballoc_bos = fd_submit->inline_suballoc_bos;
++   fd_submit->max_suballoc_bos = ARRAY_SIZE(fd_submit->inline_suballoc_bos);
+    fd_submit->bo_table = _mesa_pointer_hash_table_create(NULL);
+    fd_submit->suballoc_bo_table = _mesa_pointer_hash_table_create(NULL);
+
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.h b/src/freedreno/drm/freedreno_ringbuffer_sp.h
-index 27d1873..373e926 100644
+index 27d1873..e9f4a6b 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.h
 +++ b/src/freedreno/drm/freedreno_ringbuffer_sp.h
-@@ -25,19 +25,28 @@
+@@ -25,19 +25,30 @@
   * (but still builds a bos table)
   */
  
@@ -237,6 +590,8 @@ index 27d1873..373e926 100644
  
 -   DECLARE_ARRAY(struct fd_bo *, bos);
 +   /* WDDM permits 65536 BOs, one beyond DECLARE_ARRAY's 16-bit count. */
++   /* These are part of the heap-allocated submit, never the stack. */
++   struct fd_bo *inline_bos[32], *inline_suballoc_bos[16];
 +   struct fd_bo **bos;
 +   unsigned nr_bos, max_bos;
 +   int build_error;
@@ -594,10 +949,29 @@ index e5ce65a..bdbc9e5 100644
     return crb;
  }
 diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
-index e642299..3032dd5 100644
+index e642299..2569a39 100644
 --- a/src/gallium/drivers/freedreno/freedreno_context.c
 +++ b/src/gallium/drivers/freedreno/freedreno_context.c
-@@ -691,9 +691,11 @@ fd_context_init(struct fd_context *ctx, struct pipe_screen *pscreen,
+@@ -118,6 +118,18 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
+    fd_bc_dump(ctx, "%p: remaining:\n", ctx);
+
+ out:
++#ifdef FD_WDDM
++   /* A non-deferred flush can reuse the last glFenceSync without any
++    * intervening draws. Finish recording on the owning thread before WGL
++    * publishes the handle. This submits work, it never waits for the GPU.
++    */
++   if (fence && !(flags & PIPE_FLUSH_DEFERRED)) {
++      if (fence->batch)
++         fd_batch_flush(fence->batch);
++      if (fencep && fence->fence)
++         fd_fence_flush(fence->fence);
++   }
++#endif
+    if (fencep)
+       fd_pipe_fence_ref(fencep, fence);
+
+@@ -691,9 +703,11 @@ fd_context_init(struct fd_context *ctx, struct pipe_screen *pscreen,
     pctx->emit_string_marker = fd_emit_string_marker;
     pctx->set_debug_callback = fd_set_debug_callback;
     pctx->get_device_reset_status = fd_get_device_reset_status;
@@ -609,7 +983,7 @@ index e642299..3032dd5 100644
     pctx->texture_barrier = fd_texture_barrier;
     pctx->memory_barrier = fd_memory_barrier;
  
-@@ -752,6 +754,9 @@ fail:
+@@ -752,6 +766,9 @@ fail:
  struct pipe_context *
  fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
  {
@@ -619,27 +993,107 @@ index e642299..3032dd5 100644
     struct fd_context *ctx = fd_context(pctx);
  
     if (!(flags & PIPE_CONTEXT_PREFER_THREADED))
-@@ -779,4 +784,5 @@ fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
+@@ -779,4 +796,5 @@ fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
     }
  
     return tc;
 +#endif
  }
 diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
-index b0638e1..2c8c627 100644
+index b0638e1..8270783 100644
 --- a/src/gallium/drivers/freedreno/freedreno_fence.c
 +++ b/src/gallium/drivers/freedreno/freedreno_fence.c
-@@ -139,8 +139,8 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
+@@ -6,6 +6,10 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+
++#include <errno.h>
++#include "util/log.h"
++#include "util/u_atomic.h"
++#include "util/u_debug.h"
+ #include "util/os_file.h"
+ #include "util/u_inlines.h"
+
+@@ -133,25 +137,57 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
+     * yet, so always do fence_flush() *first* before delegating to
+     * fence->last_fence
+     */
++#ifdef FD_WDDM
++   /* No TC, sync_file or imported semaphore fences here. A GL sync and
++    * the presenter can share this handle. Never mutate fence->flushed
++    * from either waiter or run context callbacks on the presenter.
++    */
++   if (fence->batch) {
++      if (!pctx || pctx != &fence->batch->ctx->base) {
++         mesa_loge("FD740 deferred fence on non-owner thread");
++         return false;
++      }
++      fd_batch_flush(fence->batch);
++   }
++#else
+    if (!fence_flush(pctx, fence, timeout))
+       return false;
++#endif
+
     if (fence->last_fence)
        return fd_pipe_fence_finish(pscreen, pctx, fence->last_fence, timeout);
  
 -   if (fence->last_fence)
 -      fence = fence->last_fence;
-+   if (!fence->fence)
++   if (!fence->fence) {
++      mesa_loge("FD740 missing submit fence");
 +      return false;
++   }
  
++#ifdef FD_WDDM
++   if (fence->use_fence_fd || fence->syncobj) {
++      mesa_loge("FD740 unsupported external fence");
++      return false;
++   }
++#else
     if (fence->use_fence_fd) {
        assert(fence->fence);
+       int ret = sync_wait(fence->fence->fence_fd, timeout / 1000000);
+       return ret == 0;
+    }
+-
+-   if (fd_pipe_wait_timeout(fence->pipe, fence->fence, timeout))
+-      return false;
+-
+-   return true;
++#endif
++   int ret = fd_pipe_wait_timeout(fence->pipe, fence->fence, timeout);
++#ifdef FD_WDDM
++   if (ret && (ret != -ETIMEDOUT ||
++               (timeout && debug_get_bool_option("A740_FD_TRACE_WAITS", false)))) {
++      if (!p_atomic_read(&fence->fence->submit_done)) {
++         mesa_loge("FD740 submit pending ns=%llu status=%d", (unsigned long long)timeout, ret);
++         return false;
++      }
++      mesa_loge("FD740 %s wait ns=%llu ufence=%u kfence=%u submit=%d status=%d",
++                pctx ? "context" : "present", (unsigned long long)timeout,
++                fence->fence->ufence, fence->fence->kfence, fence->fence->submit_error, ret);
++   }
++#endif
++   return ret == 0;
+ }
+
+ /* ctx may be NULL for fences created from the screen.  Such a fence holds a
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index accf366..03851f7 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -731,6 +731,10 @@ flush_ring(struct fd_batch *batch)
+    if (FD_DBG(NOHW)) {
+       /* construct a dummy fence: */
+       fence = fd_fence_new(batch->ctx->pipe, use_fence_fd);
++#ifdef FD_WDDM
++      /* NOHW is the only locally completed submit. */
++      p_atomic_set(&fence->submit_done, 1);
++#endif
+    } else {
+       fence = fd_submit_flush(batch->submit, batch->in_fence_fd, use_fence_fd);
+    }
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
 index baf584c..35fdb63 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
@@ -1032,7 +1486,7 @@ index f7fd58e..cd16ee0 100644
     PFD_SUPPORT_GDI,
     PFD_DOUBLEBUFFER | PFD_SWAP_EXCHANGE | PFD_SUPPORT_GDI,
 diff --git a/src/gallium/frontends/wgl/stw_st.c b/src/gallium/frontends/wgl/stw_st.c
-index 2bf5c76..750fcd0 100644
+index 2bf5c76..5e9098c 100644
 --- a/src/gallium/frontends/wgl/stw_st.c
 +++ b/src/gallium/frontends/wgl/stw_st.c
 @@ -57,6 +57,9 @@ struct stw_st_framebuffer {
@@ -1089,7 +1543,7 @@ index 2bf5c76..750fcd0 100644
              templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
              templ.nr_samples = templ.nr_storage_samples =
                 MAX2(stwfb->stvis.samples, 1);
-@@ -298,6 +322,16 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+@@ -298,6 +322,22 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
                                                               &templ,
                                                               data);
           } else {
@@ -1097,8 +1551,14 @@ index 2bf5c76..750fcd0 100644
 +#ifdef GALLIUM_FREEDRENO
 +            if (stwfb->fb->winsys_framebuffer && ws->direct_scanout) {
 +               if (i == ST_ATTACHMENT_BACK_LEFT) {
-+                  if (!ws->acquire_back(ws, &stwfb->textures[i]))
++                  if (!ws->acquire_back(ws, &stwfb->textures[i])) {
 +                     mask &= ~ST_ATTACHMENT_BACK_LEFT_MASK;
++                  } else if (!stw_st_offscreen(stwfb)) {
++                     /* Newly retired FLIP_DISCARD color has undefined
++                      * contents. Avoid restoring it into GMEM. Never
++                      * invalidate a retained MSAA, front or depth image. */
++                     st->pipe->invalidate_resource(st->pipe, stwfb->textures[i]);
++                  }
 +               } else {
 +                  stwfb->textures[i] = stw_dev->screen->resource_create(stw_dev->screen, &templ);
 +               }
@@ -1106,7 +1566,7 @@ index 2bf5c76..750fcd0 100644
  #endif
              if (stwfb->fb->winsys_framebuffer)
                 stwfb->textures[i] = stwfb->fb->winsys_framebuffer->get_resource(
-@@ -324,6 +358,15 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+@@ -324,6 +364,15 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
        }
     }
 
@@ -1122,7 +1582,7 @@ index 2bf5c76..750fcd0 100644
     stwfb->texture_width = width;
     stwfb->texture_height = height;
     stwfb->texture_mask = mask;
-@@ -346,6 +389,12 @@ stw_st_framebuffer_validate(struct st_context *st,
+@@ -346,6 +395,12 @@ stw_st_framebuffer_validate(struct st_context *st,
  
     stw_framebuffer_lock(stwfb->fb);
  
@@ -1135,7 +1595,7 @@ index 2bf5c76..750fcd0 100644
     if (stwfb->fb->must_resize || (statt_mask & ST_ATTACHMENT_FRONT_LEFT_MASK) ||
         (statt_mask & ~stwfb->texture_mask)) {
        stw_st_framebuffer_validate_locked(st, &stwfb->base,
-@@ -353,6 +402,15 @@ stw_st_framebuffer_validate(struct st_context *st,
+@@ -353,6 +408,15 @@ stw_st_framebuffer_validate(struct st_context *st,
        stwfb->fb->must_resize = false;
     }
  
@@ -1151,7 +1611,26 @@ index 2bf5c76..750fcd0 100644
     struct pipe_resource **textures =
        stw_st_offscreen(stwfb) ? stwfb->msaa_textures
                                : stwfb->textures;
-@@ -401,6 +459,25 @@ notify_before_flush_cb(void* _args)
+@@ -376,6 +440,7 @@ struct notify_before_flush_cb_args {
+    struct st_context *st;
+    struct stw_st_framebuffer *stwfb;
+    unsigned flags;
++   bool explicit_producer;
+ };
+
+ static void
+@@ -397,10 +462,36 @@ notify_before_flush_cb(void* _args)
+       /* FRONT_LEFT is resolved in flush_frontbuffer. */
+    }
+
++#ifdef GALLIUM_FREEDRENO
++   /* The producer fence from the immediately following context flush
++    * covers the resolve and all writers. No implicit-sync BO flush is
++    * needed for the direct path, which waits before Present. */
++   if (args->explicit_producer)
++      return;
++#endif
+    if (args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT])
        pipe->flush_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT]);
  }
  
@@ -1164,7 +1643,7 @@ index 2bf5c76..750fcd0 100644
 +{
 +   struct pipe_screen *screen = stw_dev->screen;
 +   if (st) {
-+      struct notify_before_flush_cb_args args = {st, stwfb, flags};
++      struct notify_before_flush_cb_args args = {st, stwfb, flags, true};
 +      screen->fence_reference(screen, &stwfb->producer, NULL);
 +      st_context_flush(st, flags & ~(ST_FLUSH_WAIT | ST_FLUSH_FRONT),
 +                       &stwfb->producer, notify_before_flush_cb, &args);
@@ -1177,7 +1656,7 @@ index 2bf5c76..750fcd0 100644
  void
  stw_st_flush(struct st_context *st,
               struct pipe_frontend_drawable *drawable,
-@@ -413,6 +490,23 @@ stw_st_flush(struct st_context *st,
+@@ -413,9 +504,27 @@ stw_st_flush(struct st_context *st,
  
     _mesa_glthread_finish(st->ctx);
  
@@ -1190,7 +1669,7 @@ index 2bf5c76..750fcd0 100644
 +         struct pipe_screen *screen = stw_dev->screen;
 +         if (!stw_fd_flush_producer(st, stwfb, flags) || !drained ||
 +             ((flags & ST_FLUSH_WAIT) &&
-+              !screen->fence_finish(screen, st->pipe, stwfb->producer, 500000000ULL)))
++              !screen->fence_finish(screen, st->pipe, stwfb->producer, UINT64_MAX)))
 +            SetLastError(ERROR_GEN_FAILURE);
 +         stw_framebuffer_unlock(stwfb->fb);
 +         return;
@@ -1201,7 +1680,11 @@ index 2bf5c76..750fcd0 100644
     args.st = st;
     args.stwfb = stwfb;
     args.flags = flags;
-@@ -550,6 +644,11 @@ stw_st_destroy_framebuffer_locked(struct pipe_frontend_drawable *drawable)
++   args.explicit_producer = false;
+
+    /* zink presents from its own queue in submission order, so only presents
+     * that read the image on the cpu need the frame to be finished
+@@ -550,6 +659,11 @@ stw_st_destroy_framebuffer_locked(struct pipe_frontend_drawable *drawable)
        pipe_resource_reference(&stwfb->textures[i], NULL);
     }
  
@@ -1213,7 +1696,7 @@ index 2bf5c76..750fcd0 100644
     /* Notify the st manager that the framebuffer interface is no
      * longer valid.
      */
-@@ -571,6 +670,29 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
+@@ -571,6 +685,29 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
     struct pipe_resource *ptex;
     unsigned mask;
  

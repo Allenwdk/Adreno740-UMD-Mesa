@@ -63,6 +63,10 @@ Pass `-Dgallium-wgl-dll-name="$zink"` to the Turnip/Zink Meson job. Use `-Dgalli
 
 Native WGL enables GLThread and four-buffer DXGI scanout by default for eligible drawables. Set `mesa_glthread=false` or `A740_FD_DIRECT_SCANOUT=0` to isolate either change. Interval zero queues up to two jobs and requests tearing where DXGI supports it. GDI-compatible, copy, exchange and front-buffer paths retain GDI presentation.
 
+For a failed native frame wait, set `A740_FD_TRACE_WAITS=1` before starting the application and capture Mesa's log. A timed-out blocking wait records the context or presenter, requested nanoseconds, userspace and kernel fence numbers, submit result and wait result. Ordinary zero-time polls stay quiet. Use `TOPAZ_ESCLOG=1` separately to count kernel escapes. Leave both off for timing runs.
+
+Run `python3 tests/test_fd740_waits.py /tmp/mesa27-fd` after applying both overlays on a host with a C11 compiler and pthreads. The test compiles the patched wait routines with a simulated GPU and clock and uses `../Adreno740-KMD/src/msm.c` for the kernel deadline calculations. Pass `--kmd PATH` for a different KMD checkout.
+
 Turnip and Zink queue one executing and one pending non-FIFO present. MAILBOX keeps DXGI order with `Present(0, 0)`. Set `TOPAZ_WSI_ASYNC_DEPTH=1` for a single outstanding job or `TOPAZ_WSI_SYNC_PRESENT=1` for synchronous presentation. V2 scanout waits use escape `0x1007`. Older KMDs provide only best-effort V1 retirement, so finite Vulkan acquires isolate blocking legacy waits on a worker.
 
 ## Contents

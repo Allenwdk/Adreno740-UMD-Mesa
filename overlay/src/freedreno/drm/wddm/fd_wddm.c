@@ -125,6 +125,7 @@ struct fd_wddm_kmt_ctx {
    LONG telemLock;
    LONGLONG lastTelemQpc;
    LONGLONG qpcFreq;
+   int page_offsets; /* 0 unknown, 1 handle-based, -1 opaque */
 };
 
 /* Fire-and-forget Node 0 (3D) telemetry ping carrying A740_TELEM_MAGIC ('TELM') so
@@ -135,19 +136,19 @@ fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
 {
    if (!k || !k->pfnCreateContext || !k->pfnRender || k->qpcFreq <= 0)
       return;
-   if (k->telemTried && !k->hTelemContext)
-      return;
-
    LARGE_INTEGER now;
    QueryPerformanceCounter(&now);
    LONGLONG minTicks = (k->qpcFreq * 32LL) / 1000LL; /* <= 1 ping per 32 ms (~31 Hz, plenty for 1 Hz Task Manager) */
-   if (k->lastTelemQpc > 0 && (now.QuadPart - k->lastTelemQpc) < minTicks)
+   LONGLONG last = __atomic_load_n(&k->lastTelemQpc, __ATOMIC_RELAXED);
+   if (last > 0 && (now.QuadPart - last) < minTicks)
       return;
 
    if (InterlockedCompareExchange(&k->telemLock, 1, 0) != 0)
       return;
 
-   if (k->lastTelemQpc > 0 && (now.QuadPart - k->lastTelemQpc) < minTicks) {
+   last = __atomic_load_n(&k->lastTelemQpc, __ATOMIC_RELAXED);
+   if ((last > 0 && (now.QuadPart - last) < minTicks) ||
+       (k->telemTried && !k->hTelemContext)) {
       InterlockedExchange(&k->telemLock, 0);
       return;
    }
@@ -187,7 +188,7 @@ fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
       rc.NewAllocationListSize = k->telemAllocListSize;
       rc.NewPatchLocationListSize = k->telemPatchListSize;
 
-      k->lastTelemQpc = now.QuadPart;
+      __atomic_store_n(&k->lastTelemQpc, now.QuadPart, __ATOMIC_RELAXED);
       if (NT_SUCCESS(k->pfnRender(&rc))) {
          k->telemFailCount = 0;
          if (rc.pNewCommandBuffer) {
@@ -197,7 +198,7 @@ fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
          }
          if (rc.QueuedBufferCount >= 3u) {
             /* Back off slightly if EngThread already has telemetry buffers queued */
-            k->lastTelemQpc = now.QuadPart + minTicks;
+            __atomic_store_n(&k->lastTelemQpc, now.QuadPart + minTicks, __ATOMIC_RELAXED);
          }
       } else {
          if (++k->telemFailCount >= 4 && k->pfnDestroyContext) {
@@ -215,19 +216,55 @@ fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
 }
 
 static int
+fd_wddm_escape_needs_device(const void *data, unsigned size)
+{
+   const struct topazgpu_escape *te = (const struct topazgpu_escape *)data;
+   if (!te || size < sizeof(*te) || te->magic != TOPAZGPU_ESC_MAGIC)
+      return 1;
+   /* Blocking wait and read-only query escapes do not use E->hDevice in the KMD.
+    * Passing hDevice = 0 avoids dxgkrnl's exclusive DXGDEVICE lock so async
+    * presenter scanout waits and syncobj waits never serialize vkQueueSubmit /
+    * DRM_MSM_GEM_SUBMIT on the render thread. */
+   switch (te->nr) {
+   case TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2:
+   case TOPAZGPU_NR_SYNCOBJ_WAIT:
+   case TOPAZGPU_NR_SYNCOBJ_TIMELINE_WAIT:
+   case TOPAZGPU_NR_SYNCOBJ_QUERY:
+   case DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE:
+   case DRM_COMMAND_BASE + DRM_MSM_GEM_CPU_PREP:
+   case DRM_COMMAND_BASE + DRM_MSM_GEM_CPU_FINI:
+   case DRM_COMMAND_BASE + DRM_MSM_GET_PARAM:
+   case TOPAZGPU_NR_VERSION:
+   case TOPAZGPU_NR_GET_CAP:
+   case TOPAZGPU_NR_GET_MEM_STATS:
+      return 0;
+   default:
+      return 1;
+   }
+}
+
+static int
 fd_wddm_kmt_escape(void *ctx, void *data, unsigned size)
 {
    struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
    D3DKMT_ESCAPE esc;
+   int need_device;
    if (!k || !k->pfnEscape)
       return -1;
+   need_device = fd_wddm_escape_needs_device(data, size);
    memset(&esc, 0, sizeof(esc));
    esc.hAdapter = k->hAdapter;
-   esc.hDevice = k->hDevice;
+   esc.hDevice = need_device ? k->hDevice : 0;
    esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
    esc.pPrivateDriverData = data;
    esc.PrivateDriverDataSize = size;
-   return NT_SUCCESS(k->pfnEscape(&esc)) ? 0 : -1;
+   if (NT_SUCCESS(k->pfnEscape(&esc)))
+      return 0;
+   if (!need_device && k->hDevice) {
+      esc.hDevice = k->hDevice;
+      return NT_SUCCESS(k->pfnEscape(&esc)) ? 0 : -1;
+   }
+   return -1;
 }
 
 static void
@@ -587,6 +624,7 @@ fd_wddm_close(int fd)
 static unsigned esc_count[256];
 static ULONGLONG esc_t0;
 static int esc_log = -1;
+static SRWLOCK esc_stats_lock = SRWLOCK_INIT;
 static unsigned esc_new_sz[8][4];
 
 static void
@@ -600,14 +638,21 @@ esc_stats_new(const void *data)
 }
 
 static void
-esc_stats(unsigned nr)
+esc_stats(unsigned nr, const void *data, unsigned size)
 {
-   if (esc_log < 0) {
-      const char *e = getenv("TOPAZ_ESCLOG");
-      esc_log = e && e[0] == '1';
-   }
-   if (!esc_log)
+   if (__atomic_load_n(&esc_log, __ATOMIC_RELAXED) == 0)
       return;
+   AcquireSRWLockExclusive(&esc_stats_lock);
+   if (__atomic_load_n(&esc_log, __ATOMIC_RELAXED) < 0) {
+      const char *e = getenv("TOPAZ_ESCLOG");
+      __atomic_store_n(&esc_log, e && e[0] == '1', __ATOMIC_RELAXED);
+   }
+   if (!__atomic_load_n(&esc_log, __ATOMIC_RELAXED)) {
+      ReleaseSRWLockExclusive(&esc_stats_lock);
+      return;
+   }
+   if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW && data && size >= sizeof(struct drm_msm_gem_new))
+      esc_stats_new(data);
    esc_count[nr & 0xff]++;
    ULONGLONG now = GetTickCount64();
    if (!esc_t0)
@@ -622,6 +667,7 @@ esc_stats(unsigned nr)
       memset(esc_count, 0, sizeof(esc_count));
       esc_t0 = now;
    }
+   ReleaseSRWLockExclusive(&esc_stats_lock);
 }
 
 /* Standard WDDM process GPU scheduling priority -> Linux drm/msm 4-ring priority
@@ -711,10 +757,6 @@ esc(int fd, unsigned nr, void *data, unsigned size)
       }
    }
 
-   esc_stats(nr);
-   if (esc_log > 0 && nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW)
-      esc_stats_new(data);
-
    fd_wddm_escape_fn fn = NULL;
    void *ctx = NULL;
    AcquireSRWLockShared(&fds_lock);
@@ -725,6 +767,36 @@ esc(int fd, unsigned nr, void *data, unsigned size)
    ReleaseSRWLockShared(&fds_lock);
    if (!fn)
       return -EBADF;
+
+   /* TopazGpu GemInfo(GET_OFFSET) returns handle << PAGE_SHIFT and
+    * Mmap validates the handle, backing and purge state again. For a known
+    * live KMT BO skip the redundant ioctl after confirming the convention
+    * once on this device. Other transports still use the driver's token. */
+   int *offset_mode = NULL;
+   uint64_t page_offset = 0;
+   if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_INFO && fn == fd_wddm_kmt_escape &&
+       size == sizeof(struct drm_msm_gem_info) && data) {
+      struct drm_msm_gem_info *info = data;
+      if (info->info == MSM_INFO_GET_OFFSET && info->handle &&
+          info->handle < FD_WDDM_HANDLE_MAX && !info->len) {
+         AcquireSRWLockShared(&fds[i].bo_meta_lock);
+         bool live = fds[i].bo_size_kb && fds[i].bo_size_kb[info->handle];
+         ReleaseSRWLockShared(&fds[i].bo_meta_lock);
+         if (live) {
+            int *mode = &((struct fd_wddm_kmt_ctx *)ctx)->page_offsets;
+            int current = __atomic_load_n(mode, __ATOMIC_RELAXED);
+            page_offset = (uint64_t)info->handle << 12;
+            if (current > 0) {
+               info->value = page_offset;
+               return 0;
+            }
+            if (!current)
+               offset_mode = mode;
+         }
+      }
+   }
+
+   esc_stats(nr, data, size);
 
    /* Stack-allocated 8-byte aligned escape packet (1040 B) eliminates UCRT heap lock
     * + calloc/free churn across concurrent DXVK/Turnip worker threads on every DRM ioctl.
@@ -751,7 +823,10 @@ esc(int fd, unsigned nr, void *data, unsigned size)
       if (size && data)
          memcpy(data, pkt.e.data, size);
       if (ret == 0) {
-         if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW && size >= sizeof(struct drm_msm_gem_new)) {
+         if (offset_mode) {
+            struct drm_msm_gem_info *info = data;
+            __atomic_store_n(offset_mode, info->value == page_offset ? 1 : -1, __ATOMIC_RELAXED);
+         } else if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW && size >= sizeof(struct drm_msm_gem_new)) {
             const struct drm_msm_gem_new *gn = (const struct drm_msm_gem_new *)data;
             if (gn->handle < FD_WDDM_HANDLE_MAX) {
                AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
@@ -1070,6 +1145,29 @@ drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
    return ret;
 }
 
+int fd_wddm_clock_gettime(int clk, struct timespec *ts);
+
+/* SyncobjWaitArray limits a single escape to 5 s, including INT64_MAX.
+ * Keep the original absolute QPC deadline across slices. Only syncobj
+ * -ETIME is a slice expiry. MSM WAIT_FENCE and CPU_PREP have separate
+ * hang recovery and their errors must be returned to the caller. */
+static int
+syncobj_wait_ioctl(int fd, unsigned long request, void *args, int64_t deadline)
+{
+   for (;;) {
+      int ret = drmIoctl(fd, request, args);
+      if (!ret || errno != ETIME || deadline <= 0)
+         return ret;
+
+      struct timespec now;
+      fd_wddm_clock_gettime(CLOCK_MONOTONIC, &now);
+      if (now.tv_sec * INT64_C(1000000000) + now.tv_nsec >= deadline) {
+         errno = ETIME;
+         return -1;
+      }
+   }
+}
+
 int
 drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
                int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled)
@@ -1080,7 +1178,7 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
    args.timeout_nsec = timeout_nsec;
    args.count_handles = num_handles;
    args.flags = flags;
-   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &args);
+   int ret = syncobj_wait_ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &args, timeout_nsec);
    if (ret == 0 && first_signaled)
       *first_signaled = args.first_signaled;
    return ret;
@@ -1125,7 +1223,7 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
    args.timeout_nsec = timeout_nsec;
    args.count_handles = num_handles;
    args.flags = flags;
-   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &args);
+   int ret = syncobj_wait_ioctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &args, timeout_nsec);
    if (ret == 0 && first_signaled)
       *first_signaled = args.first_signaled;
    return ret;
@@ -1278,19 +1376,23 @@ int fd_wddm_cond_wait(pthread_cond_t *c, pthread_mutex_t *m)
    return SleepConditionVariableSRW((PCONDITION_VARIABLE)c, (PSRWLOCK)m, INFINITE, 0) ? 0 : -1;
 }
 
-int fd_wddm_clock_gettime(int clk, struct timespec *ts);
 int fd_wddm_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts)
 {
    DWORD ms = INFINITE;
    if (ts) {
       struct timespec now;
       fd_wddm_clock_gettime(1, &now);
-      int64_t diff_ns = ((int64_t)ts->tv_sec - (int64_t)now.tv_sec) * 1000000000LL +
-                        ((int64_t)ts->tv_nsec - (int64_t)now.tv_nsec);
-      if (diff_ns <= 0)
+      if (ts->tv_sec < now.tv_sec ||
+          (ts->tv_sec == now.tv_sec && ts->tv_nsec <= now.tv_nsec))
          return ETIMEDOUT;
-      int64_t diff_ms = (diff_ns + 999999LL) / 1000000LL;
-      ms = (diff_ms >= (int64_t)0x7FFFFFFF) ? 0x7FFFFFFFu : (DWORD)diff_ms;
+      uint64_t seconds = ts->tv_sec - now.tv_sec;
+      if (seconds > UINT32_MAX / 1000) {
+         ms = INFINITE - 1;
+      } else {
+         uint64_t ns = seconds * 1000000000ULL + ts->tv_nsec - now.tv_nsec;
+         uint64_t rounded = (ns + 999999) / 1000000;
+         ms = rounded >= INFINITE ? INFINITE - 1 : (DWORD)rounded;
+      }
    }
    if (SleepConditionVariableSRW((PCONDITION_VARIABLE)c, (PSRWLOCK)m, ms, 0))
       return 0;
@@ -1314,11 +1416,14 @@ int fd_wddm_sysinfo(struct sysinfo *si)
 
 int fd_wddm_clock_gettime(int clk, struct timespec *ts)
 {
-   static LARGE_INTEGER freq;
-   LARGE_INTEGER now;
+   static LONGLONG cached_freq;
+   LARGE_INTEGER freq, now;
    (void)clk;
-   if (!freq.QuadPart)
+   freq.QuadPart = __atomic_load_n(&cached_freq, __ATOMIC_RELAXED);
+   if (!freq.QuadPart) {
       QueryPerformanceFrequency(&freq);
+      __atomic_store_n(&cached_freq, freq.QuadPart, __ATOMIC_RELAXED);
+   }
    QueryPerformanceCounter(&now);
    ts->tv_sec = (time_t)(now.QuadPart / freq.QuadPart);
    ts->tv_nsec = (long)((now.QuadPart % freq.QuadPart) * 1000000000ll / freq.QuadPart);

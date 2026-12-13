@@ -92,7 +92,9 @@ struct Framebuffer : stw_winsys_framebuffer {
    // needs a pipe_context or the drawable lock to finish a submitted fence.
    bool execute(Job &job, UINT sync)
    {
-      bool done = screen->fence_finish(screen, nullptr, job.fence, 500000000ULL);
+      // A slow producer is not a lost swapchain. Let MSM handle hang
+      // detection and propagate real submit/device errors.
+      bool done = screen->fence_finish(screen, nullptr, job.fence, UINT64_MAX);
       screen->fence_reference(screen, &job.fence, nullptr);
       if (!done || lost || !matches(job) || !IsWindow(window))
          return false;
@@ -160,8 +162,14 @@ struct Framebuffer : stw_winsys_framebuffer {
       if (!slots[i].presented)
          return true;
       uint32_t result;
-      if (fd_wddm_wait_scanout_idle_v2(fd, hook.gem_bo[i], 25, 0, slots[i].serial, &result) ||
-          result != TOPAZGPU_SCANOUT_RETIRED)
+      if (fd_wddm_wait_scanout_idle_v2(fd, hook.gem_bo[i], 25, 0, slots[i].serial, &result))
+         return false;
+      // Give a delayed compositor a second chance before failing acquire.
+      // Never reuse on a timeout, transport failure or generation change.
+      if ((result == TOPAZGPU_SCANOUT_TIMEOUT || result == TOPAZGPU_SCANOUT_BUSY) &&
+          fd_wddm_wait_scanout_idle_v2(fd, hook.gem_bo[i], 100, 0, slots[i].serial, &result))
+         return false;
+      if (result != TOPAZGPU_SCANOUT_RETIRED)
          return false;
       slots[i].presented = false;
       return true;
@@ -301,7 +309,7 @@ struct Framebuffer : stw_winsys_framebuffer {
       if (chain) {
          pipe_fence_handle *fence = nullptr;
          pipe->flush(pipe, &fence, 0);
-         bool done = fence && screen->fence_finish(screen, pipe, fence, 500000000ULL);
+         bool done = fence && screen->fence_finish(screen, pipe, fence, UINT64_MAX);
          if (fence)
             screen->fence_reference(screen, &fence, nullptr);
          if (!done)
