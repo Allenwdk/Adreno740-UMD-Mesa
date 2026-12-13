@@ -16,6 +16,8 @@ char *fd_wddm_strndup(const char *s, size_t n);
 int fd_wddm_ftruncate(int fd, long long len);
 FILE *fd_wddm_open_memstream(char **ptr, size_t *size);
 int fd_wddm_open_kmt(void);
+int fd_wddm_ref(int fd);
+int fd_wddm_get_luid(int fd, unsigned long *low, long *high);
 int fd_wddm_close(int fd);
 int fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
                                unsigned *out_bo, unsigned *out_offset,
