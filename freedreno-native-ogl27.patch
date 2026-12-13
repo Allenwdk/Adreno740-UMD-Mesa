@@ -392,7 +392,7 @@ index d2608a1..6f758f7 100644
     if (fd_submit->in_fence_fd != -1)
        close(fd_submit->in_fence_fd);
 diff --git a/src/freedreno/drm/wddm/fd_wddm.c b/src/freedreno/drm/wddm/fd_wddm.c
-index c72555c..6d1d4e4 100644
+index 256a0d9..1a063a9 100644
 --- a/src/freedreno/drm/wddm/fd_wddm.c
 +++ b/src/freedreno/drm/wddm/fd_wddm.c
 @@ -27,6 +27,7 @@
@@ -403,7 +403,7 @@ index c72555c..6d1d4e4 100644
  #include <d3dkmthk.h>
  
  #include "xf86drm.h"
-@@ -101,6 +102,7 @@ fd_wddm_open(fd_wddm_escape_fn escape, void *ctx)
+@@ -103,6 +104,7 @@ fd_wddm_open(fd_wddm_escape_fn escape, void *ctx)
  
  /* ---- Standalone GDI32 D3DKMT escape channel for Vulkan Turnip & OpenGL WGL ICDs ---- */
  struct fd_wddm_kmt_ctx {
@@ -411,7 +411,7 @@ index c72555c..6d1d4e4 100644
     HMODULE gdi32;
     D3DKMT_HANDLE hAdapter;
     D3DKMT_HANDLE hDevice;
-@@ -310,6 +312,7 @@ fd_wddm_open_kmt(void)
+@@ -312,6 +314,7 @@ fd_wddm_open_kmt(void)
        return -1;
     }
  
@@ -419,7 +419,7 @@ index c72555c..6d1d4e4 100644
     D3DKMT_HANDLE matchedAdapter = 0;
     D3DKMT_HANDLE matchedDevice = 0;
  
-@@ -333,6 +336,7 @@ fd_wddm_open_kmt(void)
+@@ -335,6 +338,7 @@ fd_wddm_open_kmt(void)
                       if (NT_SUCCESS(pfnCreateDev(&cd))) {
                          if (fd_wddm_probe_adapter(pfnEscape, ha, cd.hDevice)) {
                             matchedAdapter = ha;
@@ -427,7 +427,7 @@ index c72555c..6d1d4e4 100644
                             matchedDevice = cd.hDevice;
                             continue;
                          }
-@@ -362,6 +366,7 @@ fd_wddm_open_kmt(void)
+@@ -364,6 +368,7 @@ fd_wddm_open_kmt(void)
              if (NT_SUCCESS(pfnCreateDev(&cd))) {
                 if (fd_wddm_probe_adapter(pfnEscape, oa.hAdapter, cd.hDevice)) {
                    matchedAdapter = oa.hAdapter;
@@ -435,7 +435,7 @@ index c72555c..6d1d4e4 100644
                    matchedDevice = cd.hDevice;
                 } else {
                    D3DKMT_DESTROYDEVICE dd = { cd.hDevice };
-@@ -393,6 +398,7 @@ fd_wddm_open_kmt(void)
+@@ -395,6 +400,7 @@ fd_wddm_open_kmt(void)
        return -1;
     }
     k->gdi32 = gdi32;
@@ -443,7 +443,7 @@ index c72555c..6d1d4e4 100644
     k->hAdapter = matchedAdapter;
     k->hDevice = matchedDevice;
     k->pfnEscape = pfnEscape;
-@@ -540,6 +546,36 @@ fd_wddm_detach(void *ctx)
+@@ -543,6 +549,36 @@ fd_wddm_detach(void *ctx)
     ReleaseSRWLockExclusive(&fds_lock);
  }
  
@@ -481,10 +481,10 @@ index c72555c..6d1d4e4 100644
  fd_wddm_close(int fd)
  {
 diff --git a/src/freedreno/drm/wddm/fd_wddm_compat.h b/src/freedreno/drm/wddm/fd_wddm_compat.h
-index 7f30700..caaee6f 100644
+index f86dac3..73045fc 100644
 --- a/src/freedreno/drm/wddm/fd_wddm_compat.h
 +++ b/src/freedreno/drm/wddm/fd_wddm_compat.h
-@@ -15,6 +15,8 @@ char *fd_wddm_strndup(const char *s, size_t n);
+@@ -16,6 +16,8 @@ char *fd_wddm_strndup(const char *s, size_t n);
  int fd_wddm_ftruncate(int fd, long long len);
  FILE *fd_wddm_open_memstream(char **ptr, size_t *size);
  int fd_wddm_open_kmt(void);
@@ -641,7 +641,7 @@ index b0638e1..2c8c627 100644
     if (fence->use_fence_fd) {
        assert(fence->fence);
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
-index baf584c..a280383 100644
+index baf584c..35fdb63 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.c
 @@ -356,6 +356,10 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
@@ -655,7 +655,21 @@ index baf584c..a280383 100644
     if (prsc->next)
        return false;
  
-@@ -737,6 +741,11 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+@@ -728,6 +732,13 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+
+    assert(trans->b.staging == NULL); /* for threaded context only */
+
++#ifdef FD_WDDM
++   if (ptrans->usage & PIPE_MAP_THREAD_SAFE) {
++      FREE(trans);
++      return;
++   }
++#endif
++
+    /* Don't use pool_transfers_unsync. We are always in the driver
+     * thread. Freeing an object into a different pool is allowed.
+     */
+@@ -737,6 +748,11 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
  static void
  invalidate_resource(struct fd_resource *rsc, unsigned usage) assert_dt
  {
@@ -667,7 +681,7 @@ index baf584c..a280383 100644
     bool needs_flush = pending(rsc, !!(usage & PIPE_MAP_WRITE));
     unsigned op = translate_usage(usage);
  
-@@ -869,6 +878,10 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+@@ -869,6 +885,10 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
                       prsc, level, usage, box->width, box->height, box->x, box->y);
     }
  
@@ -678,7 +692,40 @@ index baf584c..a280383 100644
     if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) {
        invalidate_resource(rsc, usage);
     } else {
-@@ -1500,7 +1513,7 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
+@@ -1018,6 +1038,32 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+       return NULL;
+    }
+
++#ifdef FD_WDDM
++   if (usage & PIPE_MAP_THREAD_SAFE) {
++      /* GLThread can map a fresh upload BO while the driver thread is
++       * drawing. Neither slab pool nor staging blits are safe here.
++       */
++      if (prsc->target != PIPE_BUFFER || !(usage & PIPE_MAP_WRITE) ||
++          !(usage & PIPE_MAP_UNSYNCHRONIZED))
++         return NULL;
++      trans = CALLOC_STRUCT(fd_transfer);
++      if (!trans)
++         return NULL;
++      uint8_t *map = fd_bo_map(rsc->bo);
++      if (!map) {
++         FREE(trans);
++         return NULL;
++      }
++      ptrans = &trans->b.b;
++      pipe_resource_reference(&ptrans->resource, prsc);
++      ptrans->usage = usage;
++      ptrans->box = *box;
++      rsc->valid = true;
++      *pptrans = ptrans;
++      return map + box->x;
++   }
++#endif
++
+    if (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) {
+       ptrans = slab_zalloc(&ctx->transfer_pool_unsync);
+    } else {
+@@ -1500,7 +1546,7 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
        assert(handle.type == WINSYS_HANDLE_TYPE_FD);
        rsc = fd_resource(pscreen->resource_from_handle(
           pscreen, tmpl, &handle, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE));
@@ -687,7 +734,7 @@ index baf584c..a280383 100644
        if (!rsc)
           return NULL;
  
-@@ -1889,10 +1902,12 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
+@@ -1889,10 +1935,12 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
     if (!screen->layout_resource_for_handle)
        screen->layout_resource_for_handle = fd_layout_resource_for_handle;
  
@@ -700,7 +747,7 @@ index baf584c..a280383 100644
  }
  
  static void
-@@ -1919,3 +1934,34 @@ fd_resource_context_init(struct pipe_context *pctx)
+@@ -1919,3 +1967,34 @@ fd_resource_context_init(struct pipe_context *pctx)
     pctx->invalidate_resource = fd_invalidate_resource;
     pctx->get_sample_position = u_default_get_sample_position;
  }
@@ -761,7 +808,7 @@ index d3ad635..1379c33 100644
  };
  
 diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
-index bf1b3dd..ce7e6a2 100644
+index bf1b3dd..b8a4545 100644
 --- a/src/gallium/drivers/freedreno/freedreno_screen.c
 +++ b/src/gallium/drivers/freedreno/freedreno_screen.c
 @@ -19,6 +19,9 @@
@@ -784,11 +831,15 @@ index bf1b3dd..ce7e6a2 100644
  }
  
  static uint64_t
-@@ -720,9 +726,15 @@ fd_init_screen_caps(struct fd_screen *screen)
+@@ -720,9 +726,19 @@ fd_init_screen_caps(struct fd_screen *screen)
     caps->query_memory_info = get_memory_size(screen) != 0;
  
     caps->uma = true;
 +#ifdef FD_WDDM
++   /* GLThread maps its own linear upload buffers on the application
++    * thread. fd_resource_transfer_map keeps these off the context slabs.
++    */
++   caps->map_unsynchronized_thread_safe = true;
 +   caps->memobj = false;
 +   caps->native_fence_fd = false;
 +   caps->fence_signal = false;
@@ -800,7 +851,7 @@ index bf1b3dd..ce7e6a2 100644
     caps->cull_distance = is_a6xx(screen);
     caps->shader_stencil_export = is_a6xx(screen);
     caps->two_sided_color = false;
-@@ -827,7 +839,15 @@ fd_screen_bo_get_handle(struct pipe_screen *pscreen, struct fd_bo *bo,
+@@ -827,7 +843,15 @@ fd_screen_bo_get_handle(struct pipe_screen *pscreen, struct fd_bo *bo,
     whandle->stride = stride;
  
     if (whandle->type == WINSYS_HANDLE_TYPE_SHARED) {
@@ -817,7 +868,7 @@ index bf1b3dd..ce7e6a2 100644
     } else if (whandle->type == WINSYS_HANDLE_TYPE_KMS) {
        if (screen->ro) {
           return renderonly_get_handle(scanout, whandle);
-@@ -835,15 +855,20 @@ fd_screen_bo_get_handle(struct pipe_screen *pscreen, struct fd_bo *bo,
+@@ -835,15 +859,20 @@ fd_screen_bo_get_handle(struct pipe_screen *pscreen, struct fd_bo *bo,
           uint32_t handle = fd_bo_handle(bo);
           if (!handle)
              return false;
@@ -839,7 +890,7 @@ index bf1b3dd..ce7e6a2 100644
     } else {
        return false;
     }
-@@ -913,7 +938,20 @@ fd_screen_bo_from_handle(struct pipe_screen *pscreen,
+@@ -913,7 +942,20 @@ fd_screen_bo_from_handle(struct pipe_screen *pscreen,
  {
     struct fd_screen *screen = fd_screen(pscreen);
     struct fd_bo *bo;
@@ -860,7 +911,7 @@ index bf1b3dd..ce7e6a2 100644
     if (whandle->type == WINSYS_HANDLE_TYPE_SHARED) {
        bo = fd_bo_from_name(screen->dev, whandle->handle);
     } else if (whandle->type == WINSYS_HANDLE_TYPE_KMS) {
-@@ -924,9 +962,10 @@ fd_screen_bo_from_handle(struct pipe_screen *pscreen,
+@@ -924,9 +966,10 @@ fd_screen_bo_from_handle(struct pipe_screen *pscreen,
        DBG("Attempt to import unsupported handle type %d", whandle->type);
        return NULL;
     }
@@ -872,7 +923,7 @@ index bf1b3dd..ce7e6a2 100644
        return NULL;
     }
  
-@@ -992,8 +1031,13 @@ fd_screen_create(int fd,
+@@ -992,8 +1035,13 @@ fd_screen_create(int fd,
  
     fd_screen_debug_init();
  
@@ -887,7 +938,7 @@ index bf1b3dd..ce7e6a2 100644
  
  #ifdef HAVE_PERFETTO
     fd_perfetto_init();
-@@ -1207,6 +1251,7 @@ fd_screen_create(int fd,
+@@ -1207,6 +1255,7 @@ fd_screen_create(int fd,
  
     pscreen->fence_reference = _fd_fence_ref;
     pscreen->fence_finish = fd_pipe_fence_finish;
@@ -895,7 +946,7 @@ index bf1b3dd..ce7e6a2 100644
     pscreen->fence_get_fd = fd_pipe_fence_get_fd;
  
     if (screen->has_syncobj)
-@@ -1215,6 +1260,7 @@ fd_screen_create(int fd,
+@@ -1215,6 +1264,7 @@ fd_screen_create(int fd,
     pscreen->query_dmabuf_modifiers = fd_screen_query_dmabuf_modifiers;
     pscreen->is_dmabuf_modifier_supported =
        fd_screen_is_dmabuf_modifier_supported;
@@ -981,7 +1032,7 @@ index f7fd58e..cd16ee0 100644
     PFD_SUPPORT_GDI,
     PFD_DOUBLEBUFFER | PFD_SWAP_EXCHANGE | PFD_SUPPORT_GDI,
 diff --git a/src/gallium/frontends/wgl/stw_st.c b/src/gallium/frontends/wgl/stw_st.c
-index 2bf5c76..b7abc45 100644
+index 2bf5c76..750fcd0 100644
 --- a/src/gallium/frontends/wgl/stw_st.c
 +++ b/src/gallium/frontends/wgl/stw_st.c
 @@ -57,6 +57,9 @@ struct stw_st_framebuffer {
@@ -994,7 +1045,7 @@ index 2bf5c76..b7abc45 100644
  };
  
  static uint32_t stwfb_ID = 0;
-@@ -176,6 +179,17 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+@@ -176,6 +179,19 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
     templ.array_size = 1;
     templ.last_level = 0;
  
@@ -1002,7 +1053,9 @@ index 2bf5c76..b7abc45 100644
 +   /* Flip-discard has no persistent front. Retire the chain on the first
 +    * request for one and keep the drawable on the preserved GDI path. */
 +   struct stw_winsys_framebuffer *ws = stwfb->fb->winsys_framebuffer;
++   struct pipe_resource *front = NULL;
 +   if (ws && ws->direct_scanout && (mask & ST_ATTACHMENT_FRONT_LEFT_MASK)) {
++      ws->drain(ws, &front);
 +      ws->destroy(ws, st->pipe);
 +      stwfb->fb->winsys_framebuffer = NULL;
 +      p_atomic_inc(&stwfb->base.stamp);
@@ -1012,7 +1065,7 @@ index 2bf5c76..b7abc45 100644
     /* d3d12 can't draw to its front buffer, and a zink swapchain may have no image for it
      * while the back holds one, so once the front is used, draw both offscreen
      */
-@@ -209,6 +223,13 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+@@ -209,6 +225,13 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
           templ.nr_samples = templ.nr_storage_samples = 1;
           templ.format = stwfb->stvis.color_format;
           stwfb->fb->winsys_framebuffer->resize(stwfb->fb->winsys_framebuffer, st->pipe, &templ);
@@ -1026,7 +1079,7 @@ index 2bf5c76..b7abc45 100644
        }
     }
  
-@@ -262,7 +283,8 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+@@ -262,7 +285,8 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
        if (format != PIPE_FORMAT_NONE) {
           templ.format = format;
  
@@ -1036,7 +1089,7 @@ index 2bf5c76..b7abc45 100644
              templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
              templ.nr_samples = templ.nr_storage_samples =
                 MAX2(stwfb->stvis.samples, 1);
-@@ -298,6 +320,16 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+@@ -298,6 +322,16 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
                                                               &templ,
                                                               data);
           } else {
@@ -1053,7 +1106,23 @@ index 2bf5c76..b7abc45 100644
  #endif
              if (stwfb->fb->winsys_framebuffer)
                 stwfb->textures[i] = stwfb->fb->winsys_framebuffer->get_resource(
-@@ -346,6 +378,12 @@ stw_st_framebuffer_validate(struct st_context *st,
+@@ -324,6 +358,15 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
+       }
+    }
+
++#ifdef GALLIUM_FREEDRENO
++   /* Preserve the last completed front when switching to GDI. */
++   if (front) {
++      stw_pipe_blit(st->pipe, stwfb->textures[ST_ATTACHMENT_FRONT_LEFT], front);
++      if (stw_st_offscreen(stwfb))
++         stw_pipe_blit(st->pipe, stwfb->msaa_textures[ST_ATTACHMENT_FRONT_LEFT], front);
++      pipe_resource_reference(&front, NULL);
++   }
++#endif
+    stwfb->texture_width = width;
+    stwfb->texture_height = height;
+    stwfb->texture_mask = mask;
+@@ -346,6 +389,12 @@ stw_st_framebuffer_validate(struct st_context *st,
  
     stw_framebuffer_lock(stwfb->fb);
  
@@ -1066,7 +1135,7 @@ index 2bf5c76..b7abc45 100644
     if (stwfb->fb->must_resize || (statt_mask & ST_ATTACHMENT_FRONT_LEFT_MASK) ||
         (statt_mask & ~stwfb->texture_mask)) {
        stw_st_framebuffer_validate_locked(st, &stwfb->base,
-@@ -353,6 +391,15 @@ stw_st_framebuffer_validate(struct st_context *st,
+@@ -353,6 +402,15 @@ stw_st_framebuffer_validate(struct st_context *st,
        stwfb->fb->must_resize = false;
     }
  
@@ -1082,7 +1151,7 @@ index 2bf5c76..b7abc45 100644
     struct pipe_resource **textures =
        stw_st_offscreen(stwfb) ? stwfb->msaa_textures
                                : stwfb->textures;
-@@ -401,6 +448,26 @@ notify_before_flush_cb(void* _args)
+@@ -401,6 +459,25 @@ notify_before_flush_cb(void* _args)
        pipe->flush_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT]);
  }
  
@@ -1090,7 +1159,7 @@ index 2bf5c76..b7abc45 100644
 +/* The caller finishes glthread before locking the drawable. Resolve MSAA in
 + * the usual flush callback and retain the producer across a context unbind. */
 +static bool
-+stw_fd_flush_complete(struct st_context *st, struct stw_st_framebuffer *stwfb,
++stw_fd_flush_producer(struct st_context *st, struct stw_st_framebuffer *stwfb,
 +                      unsigned flags)
 +{
 +   struct pipe_screen *screen = stw_dev->screen;
@@ -1101,24 +1170,27 @@ index 2bf5c76..b7abc45 100644
 +                       &stwfb->producer, notify_before_flush_cb, &args);
 +      st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
 +   }
-+   return stwfb->producer && screen->fence_finish(screen, st ? st->pipe : NULL,
-+                                                  stwfb->producer, 500000000ULL);
++   return stwfb->producer != NULL;
 +}
 +#endif
 +
  void
  stw_st_flush(struct st_context *st,
               struct pipe_frontend_drawable *drawable,
-@@ -413,6 +480,19 @@ stw_st_flush(struct st_context *st,
+@@ -413,6 +490,23 @@ stw_st_flush(struct st_context *st,
  
     _mesa_glthread_finish(st->ctx);
  
 +#ifdef GALLIUM_FREEDRENO
-+   if (flags & ST_FLUSH_WAIT) {
++   if (flags & (ST_FLUSH_WAIT | ST_FLUSH_FRONT)) {
 +      stw_framebuffer_lock(stwfb->fb);
 +      struct stw_winsys_framebuffer *ws = stwfb->fb->winsys_framebuffer;
 +      if (ws && ws->direct_scanout) {
-+         if (!stw_fd_flush_complete(st, stwfb, flags))
++         bool drained = ws->drain(ws, NULL);
++         struct pipe_screen *screen = stw_dev->screen;
++         if (!stw_fd_flush_producer(st, stwfb, flags) || !drained ||
++             ((flags & ST_FLUSH_WAIT) &&
++              !screen->fence_finish(screen, st->pipe, stwfb->producer, 500000000ULL)))
 +            SetLastError(ERROR_GEN_FAILURE);
 +         stw_framebuffer_unlock(stwfb->fb);
 +         return;
@@ -1129,7 +1201,7 @@ index 2bf5c76..b7abc45 100644
     args.st = st;
     args.stwfb = stwfb;
     args.flags = flags;
-@@ -550,6 +630,11 @@ stw_st_destroy_framebuffer_locked(struct pipe_frontend_drawable *drawable)
+@@ -550,6 +644,11 @@ stw_st_destroy_framebuffer_locked(struct pipe_frontend_drawable *drawable)
        pipe_resource_reference(&stwfb->textures[i], NULL);
     }
  
@@ -1141,7 +1213,7 @@ index 2bf5c76..b7abc45 100644
     /* Notify the st manager that the framebuffer interface is no
      * longer valid.
      */
-@@ -571,6 +656,29 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
+@@ -571,6 +670,29 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
     struct pipe_resource *ptex;
     unsigned mask;
  
@@ -1149,14 +1221,14 @@ index 2bf5c76..b7abc45 100644
 +   struct stw_framebuffer *fb = stwfb->fb;
 +   struct stw_winsys_framebuffer *ws = fb->winsys_framebuffer;
 +   if (ws && ws->direct_scanout) {
-+      if (!stwfb->textures[back] || !stw_fd_flush_complete(st, stwfb, ST_FLUSH_END_OF_FRAME)) {
++      if (!stwfb->textures[back] || !stw_fd_flush_producer(st, stwfb, ST_FLUSH_END_OF_FRAME)) {
 +         stw_framebuffer_unlock(fb);
 +         SetLastError(ERROR_GEN_FAILURE);
 +         return false;
 +      }
 +
 +      int interval = fb->swap_interval < 0 ? stw_dev->swap_interval : fb->swap_interval;
-+      bool shown = ws->present_resource(ws, stwfb->textures[back], interval);
++      bool shown = ws->present_resource(ws, stwfb->textures[back], stwfb->producer, interval);
 +      if (shown) {
 +         stw_dev->screen->fence_reference(stw_dev->screen, &stwfb->producer, NULL);
 +         pipe_resource_reference(&stwfb->textures[back], NULL);
@@ -1172,10 +1244,18 @@ index 2bf5c76..b7abc45 100644
     if (!ret)
        return false;
 diff --git a/src/gallium/frontends/wgl/stw_winsys.h b/src/gallium/frontends/wgl/stw_winsys.h
-index 0a268f2..af039bf 100644
+index 0a268f2..b87f306 100644
 --- a/src/gallium/frontends/wgl/stw_winsys.h
 +++ b/src/gallium/frontends/wgl/stw_winsys.h
-@@ -65,6 +65,13 @@ struct stw_winsys_framebuffer
+@@ -33,6 +33,7 @@
+ #include "util/compiler.h"
+ #include "frontend/api.h"
+
++struct pipe_fence_handle;
+ struct pipe_screen;
+ struct pipe_context;
+ struct pipe_resource;
+@@ -65,6 +66,15 @@ struct stw_winsys_framebuffer
     void
     (*set_latency)(struct stw_winsys_framebuffer *fb,
                    int latency);
@@ -1183,17 +1263,19 @@ index 0a268f2..af039bf 100644
 +#ifdef GALLIUM_FREEDRENO
 +   /* Called under the drawable lock. acquire_back returns an owned ref. */
 +   bool (*acquire_back)(struct stw_winsys_framebuffer *, struct pipe_resource **);
-+   bool (*present_resource)(struct stw_winsys_framebuffer *, struct pipe_resource *, int);
++   bool (*present_resource)(struct stw_winsys_framebuffer *, struct pipe_resource *,
++                            struct pipe_fence_handle *, int);
++   bool (*drain)(struct stw_winsys_framebuffer *, struct pipe_resource **front);
 +   bool direct_scanout;
 +#endif
  };
  
  struct stw_winsys
 diff --git a/src/gallium/targets/wgl/wgl.c b/src/gallium/targets/wgl/wgl.c
-index 100753a..aee5cdb 100644
+index 100753a..9b8d484 100644
 --- a/src/gallium/targets/wgl/wgl.c
 +++ b/src/gallium/targets/wgl/wgl.c
-@@ -64,6 +64,39 @@
+@@ -64,6 +64,42 @@
  #include "zink/zink_public.h"
  #endif
  
@@ -1210,6 +1292,9 @@ index 100753a..aee5cdb 100644
 +static bool use_freedreno = false;
 +static const driOptionDescription fd_driconf[] = {
 +#include "freedreno/driinfo_freedreno.h"
++   DRI_CONF_SECTION_PERFORMANCE
++      DRI_CONF_MESA_GLTHREAD_DRIVER(true)
++   DRI_CONF_SECTION_END
 +};
 +
 +void
@@ -1233,7 +1318,7 @@ index 100753a..aee5cdb 100644
  #ifdef GALLIUM_LLVMPIPE
  static bool use_llvmpipe = false;
  #endif
-@@ -84,6 +117,28 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
+@@ -84,6 +120,28 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
  {
     struct pipe_screen* screen = NULL;
  
@@ -1262,7 +1347,7 @@ index 100753a..aee5cdb 100644
  #ifdef GALLIUM_LLVMPIPE
     if (strcmp(driver, "llvmpipe") == 0) {
        screen = llvmpipe_create_screen(winsys);
-@@ -126,6 +181,9 @@ wgl_screen_create(HDC hDC)
+@@ -126,6 +184,9 @@ wgl_screen_create(HDC hDC)
  
     const char *const drivers[] = {
        debug_get_option_gallium_driver(),
@@ -1272,7 +1357,7 @@ index 100753a..aee5cdb 100644
  #ifdef GALLIUM_D3D12
        sw_only ? "" : "d3d12",
  #endif
-@@ -179,6 +237,43 @@ wgl_present(struct pipe_screen *screen,
+@@ -179,6 +240,43 @@ wgl_present(struct pipe_screen *screen,
     struct sw_displaytarget *dt = NULL;
  #endif
  
@@ -1316,7 +1401,7 @@ index 100753a..aee5cdb 100644
  #ifdef GALLIUM_LLVMPIPE
     if (use_llvmpipe) {
        winsys = llvmpipe_screen(screen)->winsys;
-@@ -230,6 +325,10 @@ wgl_create_framebuffer(struct pipe_screen *screen,
+@@ -230,6 +328,10 @@ wgl_create_framebuffer(struct pipe_screen *screen,
                         HWND hWnd,
                         int iPixelFormat)
  {
@@ -1327,7 +1412,7 @@ index 100753a..aee5cdb 100644
  #ifdef GALLIUM_D3D12
     if (use_d3d12)
        return d3d12_wgl_create_framebuffer(screen, hWnd, iPixelFormat);
-@@ -246,6 +345,12 @@ wgl_get_name(void)
+@@ -246,6 +348,12 @@ wgl_get_name(void)
  static const driOptionDescription *
  wgl_get_driconf(unsigned *count)
  {

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <pthread.h>
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +25,12 @@ int fd_wddm_get_mem_stats(int fd, unsigned long long *out_bo_bytes,
                           unsigned long long *out_max_bo_bytes);
 void fd_wddm_set_scanout_hint(int fd, int enable);
 void fd_wddm_wait_scanout_idle(int fd, unsigned bo, unsigned timeout_ms);
+/* A successful transport still requires checking out_result. On V1, a
+ * poll returns BUSY and a blocking wait gives best-effort retirement. */
+int fd_wddm_wait_scanout_idle_v2(int fd, uint32_t handle, uint32_t timeout_ms,
+                                 uint32_t flags, uint64_t present_serial,
+                                 uint32_t *out_result);
+int fd_wddm_has_scanout_v2(int fd);
 #ifdef __cplusplus
 }
 #endif

@@ -49,6 +49,7 @@ struct fd_wddm_slot {
    fd_wddm_cleanup_fn cleanup;
    void *ctx;
    int refs;
+   volatile LONG scanout_v2; /* 0 unknown, 1 supported, -1 V1 only */
    /* Per-fd BO madvise metadata + per-slot lock so concurrent devices in one process
     * (e.g. DWM, Edge, Steam) NEVER collide on handle indices or contend on a global lock! */
    SRWLOCK   bo_meta_lock;
@@ -78,6 +79,7 @@ fd_wddm_open_internal(fd_wddm_escape_fn escape, void *ctx, fd_wddm_cleanup_fn cl
          fds[i].cleanup = cleanup;
          fds[i].ctx = ctx;
          fds[i].refs = 1;
+         fds[i].scanout_v2 = 0;
          fds[i].bo_size_kb = sz;
          fds[i].bo_madv_sent = mv;
          ret = FD_WDDM_BASE + i;
@@ -524,6 +526,7 @@ fd_wddm_detach(void *ctx)
    for (int i = 0; i < FD_WDDM_MAX; i++) {
       if (fds[i].refs > 0 && fds[i].ctx == ctx) {
          fds[i].refs = 0;
+         InterlockedExchange(&fds[i].scanout_v2, 0);
          fds[i].escape = NULL;
          fds[i].cleanup = NULL;
          fds[i].ctx = NULL;
@@ -558,6 +561,7 @@ fd_wddm_close(int fd)
       return -1;
    }
    if (--fds[i].refs == 0) {
+      InterlockedExchange(&fds[i].scanout_v2, 0);
       cleanup = fds[i].cleanup;
       ctx = fds[i].ctx;
       fds[i].escape = NULL;
@@ -869,8 +873,8 @@ static int
 fd_wddm_pick_escape_fd(int fd, int *out_tmp_fd)
 {
    *out_tmp_fd = -1;
-   if (fd >= FD_WDDM_BASE && fd < FD_WDDM_BASE + FD_WDDM_MAX)
-      return fd;
+   if (fd >= 0)
+      return fd >= FD_WDDM_BASE && fd < FD_WDDM_BASE + FD_WDDM_MAX ? fd : -1;
    int chosen = -1;
    AcquireSRWLockShared(&fds_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
@@ -901,22 +905,91 @@ fd_wddm_set_scanout_hint(int fd, int enable)
       fd_wddm_close(tmp_fd);
 }
 
+_Static_assert(sizeof(struct topazgpu_wait_scanout_idle_v2) == 32, "scanout v2 wire size");
+_Static_assert(offsetof(struct topazgpu_wait_scanout_idle_v2, present_serial) == 24,
+               "scanout v2 serial offset");
+
+static int
+scanout_v2_escape(int fd, struct topazgpu_wait_scanout_idle_v2 *req)
+{
+   volatile LONG *cap = &fds[fd - FD_WDDM_BASE].scanout_v2;
+   if (InterlockedCompareExchange(cap, 0, 0) < 0)
+      return -ENOSYS;
+
+   int ret = esc(fd, TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2, req, sizeof(*req));
+   /* esc returns Linux errno values (ENOSYS is 38, versus UCRT's 40).
+    * A zero-handle probe may itself be rejected by a supporting KMD. */
+   if (ret == -38 || ret == -ENOSYS || (ret == -EINVAL && req->handle)) {
+      InterlockedExchange(cap, -1);
+      return -ENOSYS;
+   }
+   if (!ret) {
+      if (req->result > TOPAZGPU_SCANOUT_DEVICE_LOST)
+         return -EIO;
+      InterlockedExchange(cap, 1);
+   }
+   return ret;
+}
+
+int
+fd_wddm_has_scanout_v2(int fd)
+{
+   int tmp, use_fd = fd_wddm_pick_escape_fd(fd, &tmp);
+   if (use_fd < 0)
+      return 0;
+   LONG cap = InterlockedCompareExchange(&fds[use_fd - FD_WDDM_BASE].scanout_v2, 0, 0);
+   if (!cap) {
+      struct topazgpu_wait_scanout_idle_v2 probe = {
+         .flags = TOPAZGPU_SCANOUT_F_POLL_ONLY, .result = UINT32_MAX,
+      };
+      cap = scanout_v2_escape(use_fd, &probe) == 0;
+   }
+   if (tmp >= 0)
+      fd_wddm_close(tmp);
+   return cap > 0;
+}
+
+int
+fd_wddm_wait_scanout_idle_v2(int fd, uint32_t handle, uint32_t timeout_ms,
+                             uint32_t flags, uint64_t present_serial,
+                             uint32_t *out_result)
+{
+   if (!out_result)
+      return -EINVAL;
+   *out_result = TOPAZGPU_SCANOUT_DEVICE_LOST;
+   if (!handle || (flags & ~TOPAZGPU_SCANOUT_F_POLL_ONLY))
+      return -EINVAL;
+   int tmp, use_fd = fd_wddm_pick_escape_fd(fd, &tmp);
+   if (use_fd < 0)
+      return -EBADF;
+   struct topazgpu_wait_scanout_idle_v2 req = {
+      .handle = handle, .timeout_ms = timeout_ms, .flags = flags,
+      .result = UINT32_MAX, .present_serial = present_serial,
+   };
+   int ret = scanout_v2_escape(use_fd, &req);
+   if (ret == -ENOSYS) {
+      /* V1 treats timeout_ms == 0 as a blocking default wait. */
+      if (flags & TOPAZGPU_SCANOUT_F_POLL_ONLY) {
+         req.result = TOPAZGPU_SCANOUT_BUSY;
+         ret = 0;
+      } else {
+         struct { uint32_t handle, timeout_ms; } v1 = { handle, timeout_ms };
+         ret = esc(use_fd, TOPAZGPU_NR_WAIT_SCANOUT_IDLE, &v1, sizeof(v1));
+         req.result = TOPAZGPU_SCANOUT_RETIRED;
+      }
+   }
+   if (!ret)
+      *out_result = req.result;
+   if (tmp >= 0)
+      fd_wddm_close(tmp);
+   return ret;
+}
+
 void
 fd_wddm_wait_scanout_idle(int fd, unsigned bo, unsigned timeout_ms)
 {
-   if (bo == 0u)
-      return;
-   int tmp_fd = -1;
-   int use_fd = fd_wddm_pick_escape_fd(fd, &tmp_fd);
-   if (use_fd < 0)
-      return;
-   struct {
-      unsigned handle;
-      unsigned timeout_ms;
-   } req = { bo, timeout_ms };
-   (void)esc(use_fd, TOPAZGPU_NR_WAIT_SCANOUT_IDLE, &req, (unsigned)sizeof(req));
-   if (tmp_fd >= 0)
-      fd_wddm_close(tmp_fd);
+   uint32_t result;
+   (void)fd_wddm_wait_scanout_idle_v2(fd, bo, timeout_ms, 0, 0, &result);
 }
 
 int

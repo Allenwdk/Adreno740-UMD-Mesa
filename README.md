@@ -3,7 +3,67 @@
 > [!CAUTION]
 > **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
 
-Mesa 27.0 Turnip Vulkan 1.4 ICD (`vulkan_freedreno.dll`), Zink/Gallium OpenGL 4.6 WGL ICD (`adreno740_ogl.dll`), and `freedreno/drm/wddm` kernel transport overlay for Qualcomm Adreno 740 (SM8550) on Windows 11 ARM64 (both ARM64X hybrid and x86 WOW64).
+Mesa 27.0 Turnip Vulkan, Zink and native Freedreno OpenGL, and the WDDM transport overlay for Qualcomm Adreno 740 (SM8550) on Windows 11 ARM64 and x86 WOW64.
+
+## OpenGL dispatcher
+
+Register the dispatcher as the OpenGL ICD. Package each row together in its architecture's system directory.
+
+| Architecture | Registered ICD | Default backend | Native backend |
+| --- | --- | --- | --- |
+| ARM64X | `adreno740_ogl.dll` | `adreno740_ogl_zink.dll` | `adreno740_ogl_freedreno.dll` |
+| x86 | `adreno740_ogl_x86.dll` | `adreno740_ogl_zink_x86.dll` | `adreno740_ogl_freedreno_x86.dll` |
+
+The first ICD call selects a backend for the process. Valid values are `zink`, `freedreno` and `native` (an alias for Freedreno). The first valid setting wins.
+
+1. Process environment variable `A740_OGL_ENGINE`
+2. Executable basename (for example `javaw.exe`) under `Software\WinSheng\OpenGL\Apps`, first HKCU, then HKLM
+3. Value `Engine` under `Software\WinSheng\OpenGL`, first HKCU, then HKLM
+4. Zink
+
+Both architectures read REG_SZ values in the 64-bit registry view. If loading or resolving the selected ICD fails, the dispatcher tries the other backend. Keep both installed. Once deployed, switching requires restarting the application only. Existing contexts retain their backend and GL dispatch table.
+
+To select native Freedreno for Java applications launched through javaw.exe, run
+
+```bat
+reg add "HKCU\Software\WinSheng\OpenGL\Apps" /v javaw.exe /t REG_SZ /d freedreno /f /reg:64
+```
+
+### CI build
+
+From the overlay root with Python 3 and LLVM-MinGW 20261117 (including ARM64X support, windres, llvm-readobj and llvm-objdump) installed, run
+
+```sh
+export PATH="/tmp/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin:$PATH"
+python3 build_ogl_dispatch.py both out/dispatcher
+python3 verify_freedreno_ogl.py out/dispatcher/adreno740_ogl.dll arm64x --dispatcher
+python3 verify_freedreno_ogl.py out/dispatcher/adreno740_ogl_x86.dll x86 --dispatcher
+```
+
+The build verifies each DLL before publishing it to the output directory. The last two commands can also run independently after staging. Use `arm64x` or `x86` in place of `both` for single-architecture jobs.
+
+Build the backends in separate Mesa trees. In each isolated architecture job, start with a fresh Mesa checkout at `3b45ed48e81f5237e66199add1d4aaa25150e270` in `/tmp/mesa27` and set `ARCH` to `arm64x` or `x86`.
+
+```sh
+set -eu
+case "$ARCH" in arm64x) suffix= ;; x86) suffix=_x86 ;; *) exit 1 ;; esac
+zink=adreno740_ogl_zink$suffix
+native=adreno740_ogl_freedreno$suffix
+cp -a overlay/src/freedreno/drm/wddm /tmp/mesa27/src/freedreno/drm/
+python3 apply_turnip_27.py /tmp/mesa27 --zink-name "$zink"
+# Apply the CI job's WDK include adjustments before copying.
+test ! -e /tmp/mesa27-fd
+cp -a /tmp/mesa27 /tmp/mesa27-fd
+python3 apply_freedreno_ogl.py /tmp/mesa27-fd "$native"
+```
+
+Pass `-Dgallium-wgl-dll-name="$zink"` to the Turnip/Zink Meson job. Use `-Dgallium-wgl-dll-name="$native" -Dgallium-drivers=freedreno -Dvulkan-drivers=` for the native tree with the target windres in its cross file. Keep the existing standalone ICD names when deploying without the dispatcher by omitting `--zink-name` and using the original Meson options.
+
+### Presentation controls
+
+Native WGL enables GLThread and four-buffer DXGI scanout by default for eligible drawables. Set `mesa_glthread=false` or `A740_FD_DIRECT_SCANOUT=0` to isolate either change. Interval zero queues up to two jobs and requests tearing where DXGI supports it. GDI-compatible, copy, exchange and front-buffer paths retain GDI presentation.
+
+Turnip and Zink queue one executing and one pending non-FIFO present. MAILBOX keeps DXGI order with `Present(0, 0)`. Set `TOPAZ_WSI_ASYNC_DEPTH=1` for a single outstanding job or `TOPAZ_WSI_SYNC_PRESENT=1` for synchronous presentation. V2 scanout waits use escape `0x1007`. Older KMDs provide only best-effort V1 retirement, so finite Vulkan acquires isolate blocking legacy waits on a worker.
 
 ## Contents
 
