@@ -110,6 +110,8 @@ int drmGetNodeTypeFromFd(int fd);
 typedef int (*fd_wddm_escape_fn)(void *ctx, void *data, unsigned size);
 int fd_wddm_open(fd_wddm_escape_fn escape, void *ctx);
 int fd_wddm_open_kmt(void);
+int fd_wddm_ref(int fd);
+int fd_wddm_get_luid(int fd, unsigned long *low, long *high);
 int fd_wddm_close(int fd);
 /* the D3D device behind ctx is gone: its slots must never escape again */
 void fd_wddm_detach(void *ctx);

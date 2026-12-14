@@ -5,13 +5,13 @@ upstream Mesa 27.0.0-devel (pinned to commit 3b45ed48e81f5237e66199add1d4aaa2515
 
 Usage:
   cp -a umd/mesa_overlay/overlay/src/freedreno/drm/wddm <mesa_dir>/src/freedreno/drm/
-  python3 umd/mesa_overlay/apply_turnip_27.py <mesa_dir>
+  python3 umd/mesa_overlay/apply_turnip_27.py <mesa_dir> [--zink-name NAME]
 
 This script is strictly idempotent: running it multiple times on the same tree
 succeeds cleanly without duplicating edits.
 """
+import argparse
 import pathlib
-import sys
 
 
 def replace_once(path: pathlib.Path, old: str, new: str, label: str) -> None:
@@ -33,9 +33,14 @@ def replace_once(path: pathlib.Path, old: str, new: str, label: str) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
-        raise SystemExit("Usage: apply_turnip_27.py <mesa_root>")
-    root = pathlib.Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mesa_root", type=pathlib.Path)
+    parser.add_argument("--zink-name", default="adreno740_ogl",
+                        choices=("adreno740_ogl", "adreno740_ogl_x86",
+                                 "adreno740_ogl_zink", "adreno740_ogl_zink_x86"),
+                        help="Zink VERSIONINFO basename, matching -Dgallium-wgl-dll-name")
+    args = parser.parse_args()
+    root = args.mesa_root.resolve()
     if not (root / "meson.build").is_file():
         raise SystemExit(f"FAIL: {root} does not look like a Mesa source tree")
 
@@ -143,6 +148,15 @@ def main() -> None:
             "  tu_wsi = true\n"
             "  tu_flags += '-DVK_USE_PLATFORM_WIN32_KHR'\n"
             f"{tu_wddm_source}"
+            "  _tu_windres = find_program('aarch64-w64-mingw32-windres', 'i686-w64-mingw32-windres', 'llvm-windres', 'windres', required : false)\n"
+            "  if _tu_windres.found()\n"
+            "    libtu_files += custom_target(\n"
+            "      'vulkan_freedreno.res',\n"
+            "      input : 'vulkan_freedreno.rc',\n"
+            "      output : 'vulkan_freedreno.res',\n"
+            "      command : [_tu_windres, '-O', 'res', '-i', '@INPUT@', '-o', '@OUTPUT@'],\n"
+            "    )\n"
+            "  endif\n"
             "  tu_deps += [\n"
             "    dep_ws2_32,\n"
             "    cc.find_library('gdi32'),\n"
@@ -614,6 +628,7 @@ def main() -> None:
         "#include \"util/u_atomic.h\"\n"
         "#include \"util/rand_xor.h\"\n\n"
         "#define A740_DC_MAGIC 0x30343741u /* 'A740' */\n"
+        "#define A740_DC_MAX_DATA (64u * 1024u * 1024u)\n"
         "struct win_dc_hdr {\n"
         "   uint32_t magic;\n"
         "   uint32_t crc32;\n"
@@ -658,7 +673,12 @@ def main() -> None:
         "                              bool mkdir)\n"
         "{\n"
         "   (void)driver_id; (void)cache_dir_name_custom; (void)cache_type;\n"
-        "   const char *leaf = (gpu_name && strcmp(gpu_name, \"zink\") == 0) ? \"opengl\" : \"vulkan\";\n"
+        "   const char *leaf = \"vulkan\";\n"
+        "   if (gpu_name && strcmp(gpu_name, \"zink\") == 0)\n"
+        "      leaf = \"opengl\";\n"
+        "   else if (gpu_name && (strcmp(gpu_name, \"FD740\") == 0 ||\n"
+        "                         strcmp(gpu_name, \"freedreno\") == 0))\n"
+        "      leaf = \"freedreno\";\n"
         "   char base[MAX_PATH];\n"
         "   const char *env = os_get_option(\"MESA_SHADER_CACHE_DIR\");\n"
         "   if (!env || !env[0]) env = os_get_option(\"MESA_GLSL_CACHE_DIR\");\n"
@@ -694,22 +714,10 @@ def main() -> None:
         "disk_cache_touch_cache_user_marker(char *path) { (void)path; }\n\n"
         "void\n"
         "disk_cache_delete_old_cache(void) {}\n\n"
-        "static void\n"
-        "win_ensure_cache_buckets(const char *base_path)\n"
-        "{\n"
-        "   if (!base_path || !base_path[0]) return;\n"
-        "   static const char hex[] = \"0123456789abcdef\";\n"
-        "   char dir[MAX_PATH];\n"
-        "   for (unsigned b = 0; b < 256; b++) {\n"
-        "      snprintf(dir, sizeof(dir), \"%s\\\\%c%c\", base_path, hex[b >> 4], hex[b & 0xf]);\n"
-        "      CreateDirectoryA(dir, NULL);\n"
-        "   }\n"
-        "}\n\n"
         "bool\n"
         "disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)\n"
         "{\n"
         "   (void)mem_ctx;\n"
-        "   win_ensure_cache_buckets(cache->path);\n"
         "   size_t size = sizeof(*cache->size) + CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE;\n"
         "   char idx_path[MAX_PATH];\n"
         "   snprintf(idx_path, sizeof(idx_path), \"%s\\\\index\", cache->path);\n"
@@ -856,10 +864,14 @@ def main() -> None:
         "disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job, char *filename)\n"
         "{\n"
         "   struct disk_cache *cache = dc_job->cache;\n"
-        "   if (!cache || !filename || !dc_job->data || dc_job->size == 0) return;\n"
+        "   if (!cache || !filename || !dc_job->data || dc_job->size == 0 ||\n"
+        "       dc_job->size > A740_DC_MAX_DATA || cache->driver_keys_blob_size > UINT32_MAX)\n"
+        "      return;\n"
         "   char tmp[MAX_PATH];\n"
-        "   snprintf(tmp, sizeof(tmp), \"%s.%lu.%lu.tmp\", filename,\n"
-        "            (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());\n"
+        "   int n = snprintf(tmp, sizeof(tmp), \"%s.%lu.%lu.tmp\", filename,\n"
+        "                    (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());\n"
+        "   if (n < 0 || (size_t)n >= sizeof(tmp))\n"
+        "      return;\n"
         "   HANDLE hf = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);\n"
         "   if (hf == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {\n"
         "      const char *sep = strrchr(filename, '\\\\');\n"
@@ -887,9 +899,21 @@ def main() -> None:
         "   if (ok)\n"
         "      ok = WriteFile(hf, dc_job->data, (DWORD)dc_job->size, &wr, NULL) && wr == (DWORD)dc_job->size;\n"
         "   CloseHandle(hf);\n"
+        "   WIN32_FILE_ATTRIBUTE_DATA old_attr;\n"
+        "   int64_t old_size = 0;\n"
+        "   if (GetFileAttributesExA(filename, GetFileExInfoStandard, &old_attr)) {\n"
+        "      ULARGE_INTEGER uli;\n"
+        "      uli.LowPart = old_attr.nFileSizeLow;\n"
+        "      uli.HighPart = old_attr.nFileSizeHigh;\n"
+        "      old_size = (int64_t)uli.QuadPart;\n"
+        "   }\n"
         "   if (ok && MoveFileExA(tmp, filename, MOVEFILE_REPLACE_EXISTING)) {\n"
-        "      if (cache->size)\n"
-        "         p_atomic_add(&cache->size->value, (int64_t)(sizeof(hdr) + cache->driver_keys_blob_size + dc_job->size));\n"
+        "      if (cache->size) {\n"
+        "         int64_t new_size = (int64_t)(sizeof(hdr) + cache->driver_keys_blob_size + dc_job->size);\n"
+        "         int64_t delta = new_size - old_size;\n"
+        "         if (delta != 0)\n"
+        "            p_atomic_add(&cache->size->value, delta);\n"
+        "      }\n"
         "   } else {\n"
         "      DeleteFileA(tmp);\n"
         "   }\n"
@@ -906,7 +930,7 @@ def main() -> None:
         "   DWORD rd = 0;\n"
         "   if (!ReadFile(hf, &hdr, sizeof(hdr), &rd, NULL) || rd != sizeof(hdr) ||\n"
         "       hdr.magic != A740_DC_MAGIC || hdr.driver_blob_size != cache->driver_keys_blob_size ||\n"
-        "       hdr.data_size == 0 || hdr.data_size > (64u * 1024u * 1024u)) {\n"
+        "       hdr.data_size == 0 || hdr.data_size > A740_DC_MAX_DATA) {\n"
         "      CloseHandle(hf);\n"
         "      return NULL;\n"
         "   }\n"
@@ -1224,6 +1248,282 @@ def main() -> None:
         "src/freedreno/vulkan/tu_wsi.cc: disable DRM modifiers in Win32 WSI",
     )
 
+    # The physical device's local_fd belongs to enumeration. BOs live on
+    # the logical device opened by msm_device_init.
+    replace_once(
+        tu_wsi_cc,
+        '#include "tu_device.h"\n',
+        """#include "tu_device.h"
+
+#ifdef FD_WDDM
+extern "C" int tu_wsi_wddm_fd(VkDevice device);
+extern "C" int
+tu_wsi_wddm_fd(VkDevice device)
+{
+   VK_FROM_HANDLE(tu_device, dev, device);
+   return dev->fd;
+}
+#endif
+""",
+        "Turnip: expose the logical WDDM channel to Win32 WSI",
+    )
+
+    # A throttle fence is reused. Its handle alone cannot identify a submit.
+    # Win32 hands off each image under async_lock, then returns it under
+    # acquire_mutex. Only the owner may access its current generation.
+    wsi_common = root / "src/vulkan/wsi/wsi_common.c"
+    # Cache only positive observations on private Windows fences. Vulkan
+    # requires host synchronization of reset with all users of the fence.
+    # A DRM handle can be recycled or moved, so it is not a cache key.
+    vk_fence = root / "src/vulkan/runtime/vk_fence.c"
+    replace_once(
+        root / "src/vulkan/runtime/vk_fence.h",
+        "   struct vk_sync *temporary;\n",
+        """   struct vk_sync *temporary;
+#if defined(FD_WDDM) && defined(_WIN32)
+   int wddm_complete;
+#endif
+""",
+        "WDDM: keep completion state on each zero-initialized VkFence",
+    )
+    replace_once(
+        vk_fence,
+        "      vk_fence_reset_temporary(device, fence);\n\n      VkResult result = vk_sync_reset",
+        """#if defined(FD_WDDM) && defined(_WIN32)
+      __atomic_store_n(&fence->wddm_complete, 0, __ATOMIC_RELEASE);
+#endif
+      vk_fence_reset_temporary(device, fence);
+
+      VkResult result = vk_sync_reset""",
+        "WDDM: invalidate cached completion even when reset fails",
+    )
+    replace_once(
+        vk_fence,
+        "VKAPI_ATTR VkResult VKAPI_CALL\nvk_common_GetFenceStatus(",
+        """#if defined(FD_WDDM) && defined(_WIN32)
+static VkResult
+wddm_wait_fence(struct vk_device *device, struct vk_fence *fence, uint64_t deadline)
+{
+   /* Concurrent status readers are allowed. Never remember a timeout,
+    * pending payload, temporary acquire sync or externally mutable fence. */
+   bool cache = !fence->temporary && !fence->permanent.flags;
+   if (cache && __atomic_load_n(&fence->wddm_complete, __ATOMIC_ACQUIRE))
+      return VK_SUCCESS;
+   VkResult result = vk_sync_wait(device, vk_fence_get_active_sync(fence),
+                                  0, VK_SYNC_WAIT_COMPLETE, deadline);
+   if (cache && result == VK_SUCCESS)
+      __atomic_store_n(&fence->wddm_complete, 1, __ATOMIC_RELEASE);
+   return result;
+}
+#endif
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_common_GetFenceStatus(""",
+        "WDDM: share successful private fence waits across status readers",
+    )
+    replace_once(
+        vk_fence,
+        """   VkResult result = vk_sync_wait(device, vk_fence_get_active_sync(fence),
+                                  0 /* wait_value */,
+                                  VK_SYNC_WAIT_COMPLETE,
+                                  0 /* abs_timeout_ns */);
+""",
+        """#if defined(FD_WDDM) && defined(_WIN32)
+   VkResult result = wddm_wait_fence(device, fence, 0);
+#else
+   VkResult result = vk_sync_wait(device, vk_fence_get_active_sync(fence),
+                                  0 /* wait_value */,
+                                  VK_SYNC_WAIT_COMPLETE,
+                                  0 /* abs_timeout_ns */);
+#endif
+""",
+        "WDDM: reuse completed private fence polls",
+    )
+    replace_once(
+        vk_fence,
+        "   STACK_ARRAY(struct vk_sync_wait, waits, fenceCount);\n",
+        """#if defined(FD_WDDM) && defined(_WIN32)
+   if (fenceCount == 1) {
+      VK_FROM_HANDLE(vk_fence, fence, pFences[0]);
+      VkResult waited = wddm_wait_fence(device, fence, abs_timeout_ns);
+      VkResult status = vk_device_check_status(device);
+      return status == VK_SUCCESS ? waited : status;
+   }
+#endif
+   STACK_ARRAY(struct vk_sync_wait, waits, fenceCount);
+""",
+        "WDDM: preserve device status checks and batched wait-any/all",
+    )
+    replace_once(
+        wsi_common,
+        '#include "vk_sync_dummy.h"\n',
+        '#include "vk_sync_dummy.h"\n#ifdef FD_WDDM\n#include "vk_drm_syncobj.h"\n#endif\n',
+        "WSI: identify Turnip DRM payloads",
+    )
+    replace_once(
+        root / "src/vulkan/wsi/wsi_common_private.h",
+        "   bool acquired;\n   uint64_t present_serial;\n",
+        """   bool acquired;
+   uint64_t present_serial;
+#ifdef FD_WDDM
+   VkFence wddm_materialized;
+   uint64_t wddm_serial;
+   bool wddm_complete;
+#endif
+""",
+        "WSI: tag materialized throttle fences with their per-image present serial",
+    )
+    replace_once(
+        wsi_common,
+        "/* You can treat this like vkQueueSubmit2() except that it doesn't obey the\n",
+        """static bool
+wsi_can_copy_payloads(const struct wsi_device *wsi, const struct vk_queue *queue,
+                      const VkSubmitInfo2 *info)
+{
+   return !wsi->disable_unordered_submits &&
+          info->commandBufferInfoCount == 0 &&
+          queue->base.device->copy_sync_payloads != NULL;
+}
+
+#ifdef FD_WDDM
+/* The sole destination is a newly created or reset per-image throttle.
+ * Exchange private DRM handles, as in vk_drm_syncobj_move, without another
+ * reset. The producer can immediately reuse its now-unsignaled semaphore.
+ * Never exchange shared, temporary or timeline payloads. */
+static bool
+wsi_wddm_take_binary(struct vk_device *dev, VkSemaphore semaphore,
+                     VkFence fence, VkResult *result)
+{
+   VK_FROM_HANDLE(vk_semaphore, src, semaphore);
+   VK_FROM_HANDLE(vk_fence, dst, fence);
+   if (dev->copy_sync_payloads != vk_drm_syncobj_copy_payloads ||
+       src->type != VK_SEMAPHORE_TYPE_BINARY || src->temporary || dst->temporary ||
+       src->permanent.flags || dst->permanent.flags ||
+       src->permanent.type != dst->permanent.type ||
+       !vk_sync_type_is_drm_syncobj(src->permanent.type))
+      return false;
+
+   /* Immediate submits have already installed the binary payload. With
+    * deferred or threaded submission retain Mesa's materialization wait.
+    * An error must not consume the semaphore or retry via the copy path. */
+   *result = vk_device_is_lost(dev) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+   if (*result == VK_SUCCESS && dev->submit_mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE)
+      *result = vk_sync_wait(dev, &src->permanent, 0, VK_SYNC_WAIT_PENDING, UINT64_MAX);
+   if (*result == VK_SUCCESS) {
+      struct vk_drm_syncobj *from = vk_sync_as_drm_syncobj(&src->permanent);
+      struct vk_drm_syncobj *to = vk_sync_as_drm_syncobj(&dst->permanent);
+      SWAP(from->syncobj, to->syncobj);
+   }
+   return true;
+}
+#endif
+
+/* You can treat this like vkQueueSubmit2() except that it doesn't obey the
+""",
+        "WSI: share the exact unordered payload-copy predicate",
+    )
+    replace_once(
+        wsi_common,
+        """   if (!wsi->disable_unordered_submits &&
+       info->commandBufferInfoCount == 0 &&
+       queue->base.device->copy_sync_payloads != NULL) {
+""",
+        "   if (wsi_can_copy_payloads(wsi, queue, info)) {\n",
+        "WSI: use the shared predicate in wsi_queue_submit2_unordered",
+    )
+    replace_once(
+        wsi_common,
+        "   /* First, do the throttle waits, creating the throttle fences if needed */\n",
+        """#ifdef FD_WDDM
+   bool wddm_payload_ready = false;
+#endif
+   /* First, do the throttle waits, creating the throttle fences if needed */
+""",
+        "WSI: start every present without a materialization guarantee",
+    )
+    replace_once(
+        wsi_common,
+        "      if (swapchain->fences[image_index] == VK_NULL_HANDLE) {\n",
+        """#ifdef FD_WDDM
+      struct wsi_image *image = swapchain->get_wsi_image(swapchain, image_index);
+      VK_FROM_HANDLE(vk_fence, throttle, swapchain->fences[image_index]);
+      const bool completed = throttle && image->wddm_complete &&
+         image->wddm_materialized == swapchain->fences[image_index] &&
+         image->wddm_serial == image->present_serial &&
+         !throttle->temporary && !throttle->permanent.flags;
+      /* Consume the proof even on wait/reset failure. */
+      image->wddm_materialized = VK_NULL_HANDLE;
+      image->wddm_complete = false;
+#endif
+      if (swapchain->fences[image_index] == VK_NULL_HANDLE) {
+""",
+        "WSI: invalidate the previous throttle generation before create/reset",
+    )
+    replace_once(
+        wsi_common,
+        """         results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+                                         1, &swapchain->fences[image_index],
+                                         true, ~0ull);
+""",
+        """#ifdef FD_WDDM
+         /* Keep vk_common_WaitForFences' device-loss check and always reset. */
+         if (completed)
+            results[i] = vk_device_check_status(dev);
+         else
+#endif
+            results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+                                            1, &swapchain->fences[image_index],
+                                            true, ~0ull);
+""",
+        "WSI: reuse only a successful async COMPLETE for this throttle generation",
+    )
+    replace_once(
+        wsi_common,
+        "      VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,\n",
+        """      VkResult result;
+#ifdef FD_WDDM
+      /* Inspect imports before vk_device_copy_semaphore_payloads consumes
+       * temporary payloads. Only track a direct signal or one private binary
+       * transfer to the sole internal fence. Queue submits need their own wait.
+       */
+      if (!wsi->sw && pPresentInfo->swapchainCount == 1 && results[0] == VK_SUCCESS &&
+          fence_count == 1 && !signal_semaphore_count &&
+          submit_info.waitSemaphoreInfoCount <= 1 &&
+          wsi_can_copy_payloads(wsi, queue, &submit_info)) {
+         wddm_payload_ready = true;
+         if (submit_info.waitSemaphoreInfoCount) {
+            VK_FROM_HANDLE(vk_semaphore, sem, semaphore_wait_infos[0].semaphore);
+            wddm_payload_ready = sem->type == VK_SEMAPHORE_TYPE_BINARY &&
+                                 !sem->temporary && !sem->permanent.flags;
+         }
+      }
+      if (!(wddm_payload_ready && submit_info.waitSemaphoreInfoCount == 1 &&
+            wsi_wddm_take_binary(dev, semaphore_wait_infos[0].semaphore, fences[0], &result)))
+#endif
+         result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,
+""",
+        "WSI: exclude GPU work, imported waits, additional signals and present fences",
+    )
+    replace_once(
+        wsi_common,
+        "      image->present_serial = ++swapchain->present_serial;\n",
+        """      image->present_serial = ++swapchain->present_serial;
+#ifdef FD_WDDM
+      /* Reached only after successful signal, transfer or move to this fence.
+       */
+      if (wddm_payload_ready && swapchain->blit.type == WSI_SWAPCHAIN_NO_BLIT &&
+          swapchain->present_mode != VK_PRESENT_MODE_FIFO_KHR) {
+         VK_FROM_HANDLE(vk_fence, throttle, swapchain->fences[image_index]);
+         if (!throttle->temporary && !throttle->permanent.flags) {
+            image->wddm_materialized = swapchain->fences[image_index];
+            image->wddm_serial = image->present_serial;
+         }
+      }
+#endif
+""",
+        "WSI: publish the direct payload only after successful submission",
+    )
+
     wsi_win32 = root / "src/vulkan/wsi/wsi_common_win32.cpp"
     replace_once(
         wsi_win32,
@@ -1237,8 +1537,19 @@ def main() -> None:
         "#include \"vk_device.h\"\n"
         "#include \"vk_fence.h\"\n"
         "#include \"vk_sync.h\"\n"
+        """#include "topazgpu_escape.h"
+#define A740_WSI_SHELL_MAX_BUFFERS 16u
+extern "C" int tu_wsi_wddm_fd(VkDevice device);
+struct a740_present {
+   uint32_t image_index;
+   uint64_t present_serial;
+   VkFence fence;
+   uint32_t gem_bo;
+   VkPresentModeKHR mode;
+};
+"""
         "#endif\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: include <d3d11.h> and vk_sync headers for DXGI flip-model zero-copy WSI",
+        "src/vulkan/wsi/wsi_common_win32.cpp: include <d3d11.h> and vk_sync headers for zero-copy WSI shell",
     )
     replace_once(
         wsi_win32,
@@ -1250,11 +1561,14 @@ def main() -> None:
         "   } dxgi;\n"
         "#ifdef FD_WDDM\n"
         "   struct {\n"
-        "      ID3D11Texture2D *shared_tex;\n"
-        "      uint32_t gem_name;\n"
-        "   } d3d11;\n"
+        "      uint32_t gem_bo;\n"
+        "      bool presented;\n"
+        "      HANDLE idle_event;\n"
+        "      bool idle_pending;\n"
+        "      uint32_t idle_result;\n"
+        "   } wddm;\n"
         "#endif\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: add D3D11 shared texture state to wsi_win32_image",
+        "src/vulkan/wsi/wsi_common_win32.cpp: track direct Turnip scanout BO per swapchain image",
     )
     replace_once(
         wsi_win32,
@@ -1265,25 +1579,33 @@ def main() -> None:
         "#ifdef FD_WDDM\n"
         "   struct {\n"
         "      HMODULE d3d11_mod;\n"
+        "      HMODULE umd_mod;\n"
+        "      bool umd_mod_owned;\n"
         "      ID3D11Device *dev;\n"
         "      ID3D11DeviceContext *ctx;\n"
         "      IDXGISwapChain *sc;\n"
         "      UINT sc_flags;\n"
-        "      D3D11_TEXTURE2D_DESC tex_desc;\n"
-        "      uint32_t shared_pitch;\n"
-        "      uint32_t shared_size;\n"
-        "      uint32_t shared_off;\n"
-        "      uint64_t unfocused_until_ms;\n"
-        "      int64_t qpc_freq;\n"
-        "      int64_t last_present_qpc;\n"
-        "      int64_t min_copy_qpc;\n"
-        "      uint64_t refresh_check_ms;\n"
-        "      UINT last_sync_refresh;\n"
+        "      struct a740_wsi_shell_hook *shell;\n"
+        "      uint32_t scanout_pitch;\n"
+        "      uint32_t scanout_size;\n"
+        "      uint32_t scanout_off;\n"
+        "      uint32_t created_images;\n"
+        "      uint32_t gem_bos[A740_WSI_SHELL_MAX_BUFFERS];\n"
         "      bool active;\n"
+        "      CRITICAL_SECTION async_lock;\n"
+        "      CONDITION_VARIABLE async_cv_work;\n"
+        "      CONDITION_VARIABLE async_cv_done;\n"
+        "      HANDLE async_thread;\n"
+        "      bool async_init;\n"
+        "      bool async_stop;\n"
+        "      int fd;\n"
+        "      bool occluded;\n"
+        "      a740_present jobs[2];\n"
+        "      unsigned head, occupied, depth;\n"
         "   } d3d11;\n"
         "   uint32_t next_image_index;\n"
         "#endif\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: add D3D11 DXGI flip-model swapchain state",
+        "src/vulkan/wsi/wsi_common_win32.cpp: add zero-copy WSI Present-Only shell swapchain state",
     )
     replace_once(
         wsi_win32,
@@ -1294,14 +1616,14 @@ def main() -> None:
         "   }\n",
         "   } else {\n"
         "#ifdef FD_WDDM\n"
-        "      caps->surfaceCapabilities.minImageCount = wsi_device->sw ? 1 : 2;\n"
+        "      caps->surfaceCapabilities.minImageCount = wsi_device->sw ? 1 : 3;\n"
+        "      caps->surfaceCapabilities.maxImageCount = wsi_device->sw ? 0 : A740_WSI_SHELL_MAX_BUFFERS;\n"
         "#else\n"
         "      caps->surfaceCapabilities.minImageCount = 1;\n"
-        "#endif\n"
-        "      /* Software callbacke, there is no real maximum */\n"
         "      caps->surfaceCapabilities.maxImageCount = 0;\n"
+        "#endif\n"
         "   }\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: expose minImageCount=2 on FD_WDDM for proper multi-buffering",
+        "src/vulkan/wsi/wsi_common_win32.cpp: advertise the WDDM shell's 3 to 16 images",
     )
     replace_once(
         wsi_win32,
@@ -1332,12 +1654,24 @@ def main() -> None:
         "static VkResult\n"
         "wsi_win32_image_init(VkDevice device_h,\n",
         "#ifdef FD_WDDM\n"
-        "static const GUID WSI_IID_ID3D11Texture2D = {\n"
-        "   0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}\n"
-        "};\n"
-        "static const GUID WSI_IID_IDXGIResource = {\n"
-        "   0x035f3ab4, 0x482e, 0x4e50, {0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b}\n"
-        "};\n"
+        "/* Must stay binary-identical to A740WsiShellHook in Adreno740-D3D11-DXVK/a740_d11_abi.h */\n"
+        "#define A740_WSI_SHELL_MAGIC       0xA7405753u\n"
+        "#define A740_WSI_SHELL_VERSION     1u\n\n"
+        "struct a740_wsi_shell_hook {\n"
+        "   uint32_t magic;\n"
+        "   uint32_t version;\n"
+        "   uint32_t struct_size;\n"
+        "   uint32_t width;\n"
+        "   uint32_t height;\n"
+        "   uint32_t pitch;\n"
+        "   uint32_t size;\n"
+        "   uint32_t bo_offset;\n"
+        "   uint32_t bo_count;\n"
+        "   uint32_t alloc_cursor;\n"
+        "   volatile int32_t current_slot;\n"
+        "   uint32_t gem_bo[A740_WSI_SHELL_MAX_BUFFERS];\n"
+        "};\n\n"
+        "typedef void (__cdecl *PFN_A740D11SetWsiShell)(struct a740_wsi_shell_hook *hook);\n\n"
         "static const GUID WSI_IID_IDXGIDevice = {\n"
         "   0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}\n"
         "};\n"
@@ -1367,58 +1701,369 @@ def main() -> None:
         "      return DXGI_FORMAT_B8G8R8A8_UNORM;\n"
         "   }\n"
         "}\n\n"
+        "static void\n"
+        "wsi_win32_populate_shell_hook(struct a740_wsi_shell_hook *sh,\n"
+        "                              const struct wsi_win32_swapchain *chain,\n"
+        "                              VkExtent2D extent, uint32_t num_images)\n"
+        "{\n"
+        "   memset(sh, 0, sizeof(*sh));\n"
+        "   sh->magic        = A740_WSI_SHELL_MAGIC;\n"
+        "   sh->version      = A740_WSI_SHELL_VERSION;\n"
+        "   sh->struct_size  = (uint32_t)sizeof(*sh);\n"
+        "   sh->width        = extent.width;\n"
+        "   sh->height       = extent.height;\n"
+        "   sh->pitch        = chain->d3d11.scanout_pitch;\n"
+        "   sh->size         = chain->d3d11.scanout_size;\n"
+        "   sh->bo_offset    = chain->d3d11.scanout_off;\n"
+        "   sh->bo_count     = num_images;\n"
+        "   sh->alloc_cursor = 0u;\n"
+        "   sh->current_slot = 0;\n"
+        "   for (uint32_t i = 0; i < num_images && i < A740_WSI_SHELL_MAX_BUFFERS; i++)\n"
+        "      sh->gem_bo[i] = chain->d3d11.gem_bos[i];\n"
+        "}\n\n"
+        "static void\n"
+        "wsi_win32_set_image_idle(struct wsi_win32_swapchain *chain,\n"
+        "                         struct wsi_win32_image *image);\n\n"
+        "static inline void\n"
+        "wsi_win32_set_status(struct wsi_win32_swapchain *chain, VkResult st)\n"
+        "{\n"
+        "   if (chain->d3d11.async_init)\n"
+        "      EnterCriticalSection(&chain->d3d11.async_lock);\n"
+        "   if (chain->status == VK_SUCCESS || st == VK_ERROR_DEVICE_LOST)\n"
+        "      chain->status = st;\n"
+        "   if (chain->d3d11.async_init)\n"
+        "      LeaveCriticalSection(&chain->d3d11.async_lock);\n"
+        "}\n\n"
+        "static inline VkResult\n"
+        "wsi_win32_get_status(struct wsi_win32_swapchain *chain)\n"
+        "{\n"
+        "   if (chain->d3d11.async_init) {\n"
+        "      EnterCriticalSection(&chain->d3d11.async_lock);\n"
+        "      VkResult st = chain->status;\n"
+        "      LeaveCriticalSection(&chain->d3d11.async_lock);\n"
+        "      return st;\n"
+        "   }\n"
+        "   return chain->status;\n"
+        "}\n\n"
+        """
+/* V1 may block even with timeout_ms == 0. Only V1 needs a background
+ * wait for finite acquires. Its event belongs to the image until teardown. */
+static VOID CALLBACK
+wsi_win32_wait_idle_cb(PTP_CALLBACK_INSTANCE instance, PVOID data)
+{
+   auto *image = static_cast<wsi_win32_image *>(data);
+   auto &w = image->wddm;
+   if (fd_wddm_wait_scanout_idle_v2(image->chain->d3d11.fd, w.gem_bo, 25, 0,
+                                     image->base.present_serial, &w.idle_result))
+      w.idle_result = TOPAZGPU_SCANOUT_DEVICE_LOST;
+   SetEventWhenCallbackReturns(instance, w.idle_event);
+}
+
+static DWORD
+wsi_win32_remaining_ms(uint64_t deadline)
+{
+   uint64_t now = os_time_get_nano();
+   return now < deadline ? (DWORD)MIN2((deadline - now) / 1000000, 0xfffffffeULL) : 0;
+}
+
+static VkResult
+wsi_win32_wait_scanout(wsi_win32_image *image, uint64_t timeout, uint64_t deadline)
+{
+   auto &w = image->wddm;
+   if (!w.presented)
+      return VK_SUCCESS;
+   if (!w.gem_bo)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   const int fd = image->chain->d3d11.fd;
+   const VkResult expired = timeout ? VK_TIMEOUT : VK_NOT_READY;
+   for (;;) {
+      uint32_t result;
+      if (w.idle_pending) {
+         DWORD ms = timeout == UINT64_MAX ? INFINITE : wsi_win32_remaining_ms(deadline);
+         DWORD wait = WaitForSingleObject(w.idle_event, ms);
+         if (wait == WAIT_TIMEOUT)
+            return expired;
+         if (wait != WAIT_OBJECT_0)
+            return VK_ERROR_DEVICE_LOST;
+         w.idle_pending = false;
+         result = w.idle_result;
+      } else {
+         /* First poll with the real handle on unproven/legacy channels.
+          * Only the old escape needs to be isolated from a finite deadline. */
+         bool infinite = timeout == UINT64_MAX;
+         DWORD ms = 0;
+         if (infinite)
+            ms = 25;
+         else if (timeout && fd_wddm_has_scanout_v2(fd))
+            ms = MIN2(wsi_win32_remaining_ms(deadline), 25u);
+         if (fd_wddm_wait_scanout_idle_v2(fd, w.gem_bo, ms,
+               ms ? 0 : TOPAZGPU_SCANOUT_F_POLL_ONLY, image->base.present_serial, &result))
+            return VK_ERROR_DEVICE_LOST;
+         if (!ms && result == TOPAZGPU_SCANOUT_BUSY && !fd_wddm_has_scanout_v2(fd)) {
+            if (!w.idle_event)
+               w.idle_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+            if (!w.idle_event || !ResetEvent(w.idle_event) ||
+                !TrySubmitThreadpoolCallback(wsi_win32_wait_idle_cb, image, NULL))
+               return VK_ERROR_OUT_OF_HOST_MEMORY;
+            w.idle_pending = true;
+            continue;
+         }
+      }
+      switch (result) {
+      case TOPAZGPU_SCANOUT_RETIRED:
+         w.presented = false;
+         return VK_SUCCESS;
+      case TOPAZGPU_SCANOUT_BUSY:
+      case TOPAZGPU_SCANOUT_TIMEOUT:
+         if (!timeout || (timeout != UINT64_MAX && !wsi_win32_remaining_ms(deadline)))
+            return expired;
+         if (result == TOPAZGPU_SCANOUT_BUSY)
+            SwitchToThread();
+         break;
+      case TOPAZGPU_SCANOUT_INVALID_ALLOC:
+         return VK_ERROR_OUT_OF_DATE_KHR;
+      default:
+         return VK_ERROR_DEVICE_LOST;
+      }
+   }
+}
+
+static uint32_t
+wsi_win32_current_slot(wsi_win32_swapchain *chain)
+{
+   return (uint32_t)InterlockedCompareExchange(
+      (volatile LONG *)&chain->d3d11.shell->current_slot, 0, 0);
+}
+
+/* No ResizeBuffers or fence reset is possible while the job owns its
+ * image. The serial distinguishes successive uses of the same VkFence. */
+static bool
+wsi_win32_matches(wsi_win32_swapchain *chain, const a740_present &job)
+{
+   const auto &image = chain->images[job.image_index];
+   return chain->d3d11.active && chain->d3d11.shell &&
+          image.base.present_serial == job.present_serial &&
+          chain->base.fences[job.image_index] == job.fence &&
+          job.gem_bo && image.wddm.gem_bo == job.gem_bo &&
+          chain->d3d11.shell->gem_bo[job.image_index] == job.gem_bo;
+}
+
+static VkResult
+wsi_win32_d3d11_present_exec(wsi_win32_swapchain *chain, const a740_present &job)
+{
+   auto &d = chain->d3d11;
+   auto &image = chain->images[job.image_index];
+   if (!job.fence || !wsi_win32_matches(chain, job))
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   VK_FROM_HANDLE(vk_fence, fence, job.fence);
+   auto *dev = vk_device_from_handle(chain->base.device);
+   const bool fifo = job.mode == VK_PRESENT_MODE_FIFO_KHR;
+   int64_t start = fd_wddm_trace_begin();
+   VkResult wr = vk_sync_wait(dev, vk_fence_get_active_sync(fence), 0,
+                               fifo ? VK_SYNC_WAIT_PENDING : VK_SYNC_WAIT_COMPLETE,
+                               os_time_get_absolute_timeout(500000000ULL));
+   fd_wddm_trace_end(FD_WDDM_PRODUCER, start);
+   if (wr != VK_SUCCESS)
+      return wr == VK_ERROR_DEVICE_LOST ? wr : VK_ERROR_OUT_OF_DATE_KHR;
+   if (!wsi_win32_matches(chain, job))
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   if (d.async_init && !fifo && image.base.wddm_materialized == job.fence &&
+       image.base.wddm_serial == job.present_serial &&
+       !fence->temporary && !fence->permanent.flags)
+      image.base.wddm_complete = true;
+
+   // Drain pending producer fences after errors without flipping stale images.
+   VkResult status = wsi_win32_get_status(chain);
+   if (status != VK_SUCCESS)
+      return status;
+
+   if (d.occluded) {
+      // An occluded Present need not rotate. Discard predictions until
+      // the actual back buffer reaches the head again, after producer wait.
+      if (wsi_win32_current_slot(chain) != job.image_index)
+         return VK_SUCCESS;
+      HRESULT test = d.sc->Present(0, DXGI_PRESENT_TEST);
+      if (test == DXGI_STATUS_OCCLUDED)
+         return VK_SUCCESS;
+      if (test != S_OK)
+         return test == DXGI_ERROR_DEVICE_REMOVED || test == DXGI_ERROR_DEVICE_RESET
+                ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR;
+      d.occluded = false;
+   }
+   if (wsi_win32_current_slot(chain) != job.image_index)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   // Ordered MAILBOX uses Present(0, 0). Never skip a DXGI slot.
+   UINT flags = job.mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+                (d.sc_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
+              ? DXGI_PRESENT_ALLOW_TEARING : 0;
+   start = fd_wddm_trace_begin();
+   HRESULT hr = d.sc->Present(fifo ? 1 : 0, flags);
+   if (hr == DXGI_ERROR_INVALID_CALL && flags && wsi_win32_matches(chain, job) &&
+       wsi_win32_current_slot(chain) == job.image_index) {
+      flags = 0;
+      hr = d.sc->Present(0, 0);
+   }
+   fd_wddm_trace_end(flags ? FD_WDDM_TEARING : FD_WDDM_PRESENT, start);
+   if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+      return VK_ERROR_DEVICE_LOST;
+   if (!wsi_win32_matches(chain, job))
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   uint32_t next = (job.image_index + 1) % chain->base.image_count;
+   uint32_t actual = wsi_win32_current_slot(chain);
+   if (hr == DXGI_STATUS_OCCLUDED) {
+      d.occluded = true;
+      if (actual == job.image_index)
+         return VK_SUCCESS;
+   } else if (hr != S_OK) {
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   }
+   image.wddm.presented = true;
+   return actual == next ? VK_SUCCESS : VK_ERROR_OUT_OF_DATE_KHR;
+}
+
+static VkResult
+wsi_win32_finish_present(wsi_win32_swapchain *chain, const a740_present &job)
+{
+   VkResult result = wsi_win32_d3d11_present_exec(chain, job);
+   if (result != VK_SUCCESS)
+      wsi_win32_set_status(chain, result);
+   wsi_win32_set_image_idle(chain, &chain->images[job.image_index]);
+   return result;
+}
+
+static DWORD WINAPI
+wsi_win32_d3d11_async_worker(LPVOID arg)
+{
+   auto *chain = static_cast<wsi_win32_swapchain *>(arg);
+   auto &d = chain->d3d11;
+   EnterCriticalSection(&d.async_lock);
+   for (;;) {
+      while (!d.occupied && !d.async_stop)
+         SleepConditionVariableCS(&d.async_cv_work, &d.async_lock, INFINITE);
+      if (!d.occupied)
+         break;
+      // Keep the executing entry charged until Present and ownership return.
+      const a740_present job = d.jobs[d.head];
+      LeaveCriticalSection(&d.async_lock);
+      wsi_win32_finish_present(chain, job);
+      EnterCriticalSection(&d.async_lock);
+      d.head = (d.head + 1) % ARRAY_SIZE(d.jobs);
+      --d.occupied;
+      WakeAllConditionVariable(&d.async_cv_done);
+   }
+   LeaveCriticalSection(&d.async_lock);
+   return 0;
+}
+
+"""
+        "static void\n"
+        "wsi_win32_d3d11_async_start(struct wsi_win32_swapchain *chain, uint32_t num_images)\n"
+        "{\n"
+        "   if (chain->d3d11.async_init || num_images < 3u ||\n"
+        "       (chain->base.present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR &&\n"
+        "        chain->base.present_mode != VK_PRESENT_MODE_MAILBOX_KHR))\n"
+        "      return;\n"
+        "   const char *sync_env = getenv(\"TOPAZ_WSI_SYNC_PRESENT\");\n"
+        "   if (sync_env && sync_env[0] == '1')\n"
+        "      return;\n"
+        "   InitializeCriticalSection(&chain->d3d11.async_lock);\n"
+        "   InitializeConditionVariable(&chain->d3d11.async_cv_work);\n"
+        "   InitializeConditionVariable(&chain->d3d11.async_cv_done);\n"
+        "   chain->d3d11.async_stop = false;\n"
+        '   const char *depth = getenv("TOPAZ_WSI_ASYNC_DEPTH");\n'
+        '   chain->d3d11.depth = depth && !strcmp(depth, "1") ? 1 : 2;\n'
+        "   chain->d3d11.async_thread = CreateThread(NULL, 0, wsi_win32_d3d11_async_worker, chain, 0, NULL);\n"
+        "   if (chain->d3d11.async_thread) {\n"
+        "      SetThreadPriority(chain->d3d11.async_thread, THREAD_PRIORITY_ABOVE_NORMAL);\n"
+        "      chain->d3d11.async_init = true;\n"
+        "   } else {\n"
+        "      DeleteCriticalSection(&chain->d3d11.async_lock);\n"
+        "   }\n"
+        "}\n\n"
+        "static void\n"
+        "wsi_win32_d3d11_async_stop(struct wsi_win32_swapchain *chain)\n"
+        "{\n"
+        "   if (!chain || !chain->d3d11.async_init)\n"
+        "      return;\n"
+        "   EnterCriticalSection(&chain->d3d11.async_lock);\n"
+        "   chain->d3d11.async_stop = true;\n"
+        "   WakeAllConditionVariable(&chain->d3d11.async_cv_done);\n"
+        "   WakeAllConditionVariable(&chain->d3d11.async_cv_work);\n"
+        "   LeaveCriticalSection(&chain->d3d11.async_lock);\n"
+        "   if (chain->d3d11.async_thread) {\n"
+        "      WaitForSingleObject(chain->d3d11.async_thread, INFINITE);\n"
+        "      CloseHandle(chain->d3d11.async_thread);\n"
+        "      chain->d3d11.async_thread = NULL;\n"
+        "   }\n"
+        "   DeleteCriticalSection(&chain->d3d11.async_lock);\n"
+        "   chain->d3d11.async_init = false;\n"
+        "   assert(!chain->d3d11.occupied);\n"
+        "}\n\n"
         "static bool\n"
         "wsi_win32_init_d3d11_dxgi(struct wsi_win32_swapchain *chain, wsi_win32_surface *surface,\n"
         "                          VkSwapchainKHR old_swapchain, HWND hwnd,\n"
         "                          VkExtent2D extent, uint32_t num_images, VkFormat vk_format)\n"
         "{\n"
-        "   if (!hwnd || extent.width == 0 || extent.height == 0)\n"
+        "   if (!hwnd || extent.width == 0 || extent.height == 0 ||\n"
+        "       num_images < 2u || num_images > A740_WSI_SHELL_MAX_BUFFERS ||\n"
+        "       chain->d3d11.created_images != num_images ||\n"
+        "       chain->d3d11.scanout_pitch == 0u || chain->d3d11.scanout_size == 0u)\n"
         "      return false;\n"
         "   uint32_t bpp = 4u;\n"
         "   DXGI_FORMAT dxgi_fmt = wsi_win32_vk_to_dxgi_format(vk_format, &bpp);\n"
-        "   /* Use at least 4 DXGI backbuffers so DWM/DirectFlip scanout + queued flip never\n"
-        "    * starve Present(DO_NOT_WAIT) under high-FPS uncapped or 3K GPU-bound workloads. */\n"
-        "   UINT buf_count = num_images < 4 ? 4 : num_images;\n\n"
+        "   UINT buf_count = num_images;\n\n"
         "   /* On Windows DXGI, only ONE FLIP_DISCARD swapchain can be attached to an HWND at a time.\n"
-        "    * When an app (Zink Kopper or native Vulkan) toggles fullscreen or resizes with\n"
-        "    * oldSwapchain still alive, creating a second swapchain fails with DXGI_ERROR_INVALID_CALL\n"
-        "    * and falls back to GDI StretchBlt (which DWM ignores behind the stale flip surface,\n"
-        "    * freezing the screen!). Reuse/ResizeBuffers the previous swapchain directly, or detach\n"
-        "    * + Flush() it before recreating. */\n"
+        "    * Reuse and ResizeBuffers the previous zero-copy WSI shell swapchain in place, transferring\n"
+        "    * shell/device ownership so destroying oldSwapchain never frees live state. */\n"
         "   struct wsi_win32_swapchain *prev = surface ? surface->current_swapchain : NULL;\n"
         "   if (!prev && old_swapchain != VK_NULL_HANDLE)\n"
         "      prev = (struct wsi_win32_swapchain *)wsi_swapchain_from_handle(old_swapchain);\n"
         "   bool reused = false;\n"
         "   if (prev && prev != chain && prev->d3d11.active && prev->d3d11.sc &&\n"
-        "       prev->d3d11.dev && prev->d3d11.ctx) {\n"
+        "       prev->d3d11.dev && prev->d3d11.ctx && prev->d3d11.shell) {\n"
+        "      wsi_win32_d3d11_async_stop(prev);\n"
         "      HMODULE pmod = prev->d3d11.d3d11_mod;\n"
+        "      HMODULE pumd = prev->d3d11.umd_mod;\n"
+        "      bool pumd_owned = prev->d3d11.umd_mod_owned;\n"
         "      ID3D11Device *pdev = prev->d3d11.dev;\n"
         "      ID3D11DeviceContext *pctx = prev->d3d11.ctx;\n"
         "      IDXGISwapChain *psc = prev->d3d11.sc;\n"
         "      UINT pflags = prev->d3d11.sc_flags;\n"
+        "      struct a740_wsi_shell_hook *pshell = prev->d3d11.shell;\n"
         "      prev->d3d11.active = false;\n"
         "      prev->status = VK_ERROR_OUT_OF_DATE_KHR;\n"
         "      prev->d3d11.sc = NULL;\n"
         "      prev->d3d11.ctx = NULL;\n"
         "      prev->d3d11.dev = NULL;\n"
+        "      prev->d3d11.shell = NULL;\n"
         "      prev->d3d11.d3d11_mod = NULL;\n"
+        "      prev->d3d11.umd_mod = NULL;\n"
+        "      prev->d3d11.umd_mod_owned = false;\n"
         "      if (surface && surface->current_swapchain == prev)\n"
         "         surface->current_swapchain = NULL;\n"
         "      pctx->ClearState();\n"
         "      pctx->Flush();\n"
+        "      wsi_win32_populate_shell_hook(pshell, chain, extent, num_images);\n"
         "      HRESULT rhr = psc->ResizeBuffers(buf_count, extent.width, extent.height,\n"
         "                                       dxgi_fmt, pflags);\n"
-        "      if (FAILED(rhr) && pflags) {\n"
+        "      if ((FAILED(rhr) || pshell->alloc_cursor != num_images) && pflags) {\n"
         "         pflags = 0;\n"
+        "         wsi_win32_populate_shell_hook(pshell, chain, extent, num_images);\n"
         "         rhr = psc->ResizeBuffers(buf_count, extent.width, extent.height,\n"
         "                                  dxgi_fmt, 0);\n"
         "      }\n"
-        "      if (SUCCEEDED(rhr)) {\n"
+        "      if (SUCCEEDED(rhr) && pshell->alloc_cursor == num_images) {\n"
         "         chain->d3d11.d3d11_mod = pmod;\n"
+        "         chain->d3d11.umd_mod = pumd;\n"
+        "         chain->d3d11.umd_mod_owned = pumd_owned;\n"
         "         chain->d3d11.dev = pdev;\n"
         "         chain->d3d11.ctx = pctx;\n"
         "         chain->d3d11.sc = psc;\n"
         "         chain->d3d11.sc_flags = pflags;\n"
+        "         chain->d3d11.shell = pshell;\n"
         "         reused = true;\n"
         "      } else {\n"
         "         psc->Release();\n"
@@ -1426,21 +2071,52 @@ def main() -> None:
         "         pctx->Flush();\n"
         "         pctx->Release();\n"
         "         pdev->Release();\n"
+        "         free(pshell);\n"
         "         if (pmod) FreeLibrary(pmod);\n"
+        "         if (pumd_owned && pumd) FreeLibrary(pumd);\n"
         "      }\n"
         "   }\n\n"
         "   if (!reused) {\n"
+        "      const char *umd_name = (sizeof(void *) == 4)\n"
+        "         ? \"adreno740_d3d11umd_x86.dll\" : \"adreno740_d3d11umd.dll\";\n"
+        "      HMODULE umd_mod = GetModuleHandleA(umd_name);\n"
+        "      bool umd_owned = false;\n"
+        "      if (!umd_mod) {\n"
+        "         umd_mod = LoadLibraryExA(umd_name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);\n"
+        "         if (!umd_mod)\n"
+        "            umd_mod = LoadLibraryA(umd_name);\n"
+        "         umd_owned = (umd_mod != NULL);\n"
+        "      }\n"
+        "      if (!umd_mod)\n"
+        "         return false;\n"
+        "      PFN_A740D11SetWsiShell pfnSetShell =\n"
+        "         (PFN_A740D11SetWsiShell)GetProcAddress(umd_mod, \"A740D11SetWsiShell\");\n"
+        "      if (!pfnSetShell) {\n"
+        "         if (umd_owned) FreeLibrary(umd_mod);\n"
+        "         return false;\n"
+        "      }\n"
         "      HMODULE mod = LoadLibraryExA(\"d3d11.dll\", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);\n"
         "      if (!mod)\n"
         "         mod = LoadLibraryA(\"d3d11.dll\");\n"
-        "      if (!mod)\n"
+        "      if (!mod) {\n"
+        "         if (umd_owned) FreeLibrary(umd_mod);\n"
         "         return false;\n"
+        "      }\n"
         "      PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN pfnCreate =\n"
         "         (PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN)GetProcAddress(mod, \"D3D11CreateDeviceAndSwapChain\");\n"
         "      if (!pfnCreate) {\n"
         "         FreeLibrary(mod);\n"
+        "         if (umd_owned) FreeLibrary(umd_mod);\n"
         "         return false;\n"
         "      }\n"
+        "      struct a740_wsi_shell_hook *shell =\n"
+        "         (struct a740_wsi_shell_hook *)calloc(1, sizeof(*shell));\n"
+        "      if (!shell) {\n"
+        "         FreeLibrary(mod);\n"
+        "         if (umd_owned) FreeLibrary(umd_mod);\n"
+        "         return false;\n"
+        "      }\n"
+        "      wsi_win32_populate_shell_hook(shell, chain, extent, num_images);\n"
         "      DXGI_SWAP_CHAIN_DESC desc;\n"
         "      memset(&desc, 0, sizeof(desc));\n"
         "      desc.BufferCount = buf_count;\n"
@@ -1454,25 +2130,38 @@ def main() -> None:
         "      desc.Windowed = TRUE;\n"
         "      desc.OutputWindow = hwnd;\n"
         "      static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };\n"
+        "      pfnSetShell(shell);\n"
         "      HRESULT hr = pfnCreate(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,\n"
         "                             levels, 2, D3D11_SDK_VERSION, &desc,\n"
         "                             &chain->d3d11.sc, &chain->d3d11.dev, NULL, &chain->d3d11.ctx);\n"
-        "      if (FAILED(hr)) {\n"
+        "      if (FAILED(hr) || shell->alloc_cursor != num_images) {\n"
+        "         if (chain->d3d11.sc) { chain->d3d11.sc->Release(); chain->d3d11.sc = NULL; }\n"
+        "         if (chain->d3d11.ctx) { chain->d3d11.ctx->Release(); chain->d3d11.ctx = NULL; }\n"
+        "         if (chain->d3d11.dev) { chain->d3d11.dev->Release(); chain->d3d11.dev = NULL; }\n"
         "         desc.Flags = 0;\n"
+        "         wsi_win32_populate_shell_hook(shell, chain, extent, num_images);\n"
         "         hr = pfnCreate(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,\n"
         "                        levels, 2, D3D11_SDK_VERSION, &desc,\n"
         "                        &chain->d3d11.sc, &chain->d3d11.dev, NULL, &chain->d3d11.ctx);\n"
         "      }\n"
-        "      if (FAILED(hr) || !chain->d3d11.sc || !chain->d3d11.dev || !chain->d3d11.ctx) {\n"
-        "         if (chain->d3d11.ctx) chain->d3d11.ctx->Release();\n"
+        "      pfnSetShell(NULL);\n"
+        "      if (FAILED(hr) || !chain->d3d11.sc || !chain->d3d11.dev || !chain->d3d11.ctx ||\n"
+        "          shell->alloc_cursor != num_images) {\n"
         "         if (chain->d3d11.sc) chain->d3d11.sc->Release();\n"
+        "         if (chain->d3d11.ctx) chain->d3d11.ctx->Release();\n"
         "         if (chain->d3d11.dev) chain->d3d11.dev->Release();\n"
-        "         memset(&chain->d3d11, 0, sizeof(chain->d3d11));\n"
+        "         free(shell);\n"
         "         FreeLibrary(mod);\n"
+        "         if (umd_owned) FreeLibrary(umd_mod);\n"
+        "         chain->d3d11.sc = NULL;\n"
+        "         chain->d3d11.ctx = NULL;\n"
+        "         chain->d3d11.dev = NULL;\n"
+        "         chain->d3d11.shell = NULL;\n"
+        "         chain->d3d11.d3d11_mod = NULL;\n"
+        "         chain->d3d11.umd_mod = NULL;\n"
+        "         chain->d3d11.umd_mod_owned = false;\n"
         "         return false;\n"
         "      }\n"
-        "      /* Prevent DXGI from hijacking Alt+Enter / fullscreen state behind GLFW/WGL,\n"
-        "       * and raise the WSI CopyResource+Present device priority to max (+7). */\n"
         "      IDXGIDevice *dxgi_dev = NULL;\n"
         "      if (SUCCEEDED(chain->d3d11.dev->QueryInterface(WSI_IID_IDXGIDevice, (void **)&dxgi_dev)) && dxgi_dev) {\n"
         "         (void)dxgi_dev->SetGPUThreadPriority(7);\n"
@@ -1488,75 +2177,40 @@ def main() -> None:
         "         dxgi_dev->Release();\n"
         "      }\n"
         "      chain->d3d11.d3d11_mod = mod;\n"
+        "      chain->d3d11.umd_mod = umd_mod;\n"
+        "      chain->d3d11.umd_mod_owned = umd_owned;\n"
         "      chain->d3d11.sc_flags = desc.Flags;\n"
+        "      chain->d3d11.shell = shell;\n"
         "   }\n"
-        "   memset(&chain->d3d11.tex_desc, 0, sizeof(chain->d3d11.tex_desc));\n"
-        "   chain->d3d11.tex_desc.Width = extent.width;\n"
-        "   chain->d3d11.tex_desc.Height = extent.height;\n"
-        "   chain->d3d11.tex_desc.MipLevels = 1;\n"
-        "   chain->d3d11.tex_desc.ArraySize = 1;\n"
-        "   chain->d3d11.tex_desc.Format = dxgi_fmt;\n"
-        "   chain->d3d11.tex_desc.SampleDesc.Count = 1;\n"
-        "   chain->d3d11.tex_desc.Usage = D3D11_USAGE_DEFAULT;\n"
-        "   chain->d3d11.tex_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;\n"
-        "   chain->d3d11.tex_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;\n\n"
-        "   /* Probe one shared texture to learn exact KMD linear stride & size before wsi_create_image */\n"
-        "   ID3D11Texture2D *probe = NULL;\n"
-        "   unsigned bo = 0, off = 0, pitch = 0, sz = 0;\n"
-        "   if (SUCCEEDED(chain->d3d11.dev->CreateTexture2D(&chain->d3d11.tex_desc, NULL, &probe)) && probe) {\n"
-        "      IDXGIResource *dxres = NULL;\n"
-        "      if (SUCCEEDED(probe->QueryInterface(WSI_IID_IDXGIResource, (void **)&dxres)) && dxres) {\n"
-        "         HANDLE hShare = NULL;\n"
-        "         if (SUCCEEDED(dxres->GetSharedHandle(&hShare)) && hShare)\n"
-        "            fd_wddm_open_shared_handle(-1, hShare, &bo, &off, &pitch, &sz);\n"
-        "         dxres->Release();\n"
-        "      }\n"
-        "      probe->Release();\n"
-        "   }\n"
-        "   if (bo == 0 || pitch < extent.width * bpp || sz < pitch * extent.height) {\n"
-        "      HMODULE fmod = chain->d3d11.d3d11_mod;\n"
-        "      chain->d3d11.ctx->ClearState();\n"
-        "      chain->d3d11.ctx->Flush();\n"
-        "      chain->d3d11.sc->Release();\n"
-        "      chain->d3d11.ctx->Release();\n"
-        "      chain->d3d11.dev->Release();\n"
-        "      if (fmod) FreeLibrary(fmod);\n"
-        "      memset(&chain->d3d11, 0, sizeof(chain->d3d11));\n"
-        "      return false;\n"
-        "   }\n"
-        "   chain->d3d11.shared_pitch = pitch;\n"
-        "   chain->d3d11.shared_size = sz;\n"
-        "   chain->d3d11.shared_off = off;\n"
+        """   /* Apply the opt-in device setting after either creation or ResizeBuffers. */
+   const char *latency = getenv("TOPAZ_DXGI_LATENCY");
+   if (latency && latency[0] >= '1' && latency[0] <= '3' && !latency[1]) {
+      IDXGIDevice1 *dxgi = NULL;
+      if (SUCCEEDED(chain->d3d11.dev->QueryInterface(IID_PPV_ARGS(&dxgi))) && dxgi) {
+         (void)dxgi->SetMaximumFrameLatency((UINT)(latency[0] - '0'));
+         dxgi->Release();
+      }
+   }
+"""
         "   chain->d3d11.active = true;\n"
+        "   wsi_win32_d3d11_async_start(chain, num_images);\n"
+        '   if (fd_wddm_trace_begin())\n'
+        '      fprintf(stderr, "Turnip DXGI %ux%u buffers=%u mode=%u depth=%u flags=%x layout=%s\\n",\n'
+        '              extent.width, extent.height, num_images, (unsigned)chain->base.present_mode,\n'
+        '              chain->d3d11.async_init ? chain->d3d11.depth : 0u, chain->d3d11.sc_flags,\n'
+        '              chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT ? "linear" : "buffer-blit");\n'
         "   if (surface)\n"
         "      surface->current_swapchain = chain;\n"
         "   return true;\n"
         "}\n\n"
         "static VkResult\n"
-        "wsi_create_wddm_buffer_image_mem(const struct wsi_swapchain *drv_chain,\n"
-        "                                 const struct wsi_image_info *info,\n"
-        "                                 struct wsi_image *image)\n"
+        "wsi_create_wddm_direct_buffer_mem(const struct wsi_swapchain *drv_chain,\n"
+        "                                  const struct wsi_image_info *info,\n"
+        "                                  struct wsi_image *image)\n"
         "{\n"
         "   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;\n"
         "   struct wsi_win32_image *wimg = container_of(image, struct wsi_win32_image, base);\n"
         "   const struct wsi_device *wsi = drv_chain->wsi;\n\n"
-        "   ID3D11Texture2D *stex = NULL;\n"
-        "   unsigned bo = 0, off = 0, pitch = 0, sz = 0;\n"
-        "   if (FAILED(chain->d3d11.dev->CreateTexture2D(&chain->d3d11.tex_desc, NULL, &stex)) || !stex)\n"
-        "      return VK_ERROR_OUT_OF_DEVICE_MEMORY;\n"
-        "   IDXGIResource *dxres = NULL;\n"
-        "   if (SUCCEEDED(stex->QueryInterface(WSI_IID_IDXGIResource, (void **)&dxres)) && dxres) {\n"
-        "      HANDLE hShare = NULL;\n"
-        "      if (SUCCEEDED(dxres->GetSharedHandle(&hShare)) && hShare)\n"
-        "         fd_wddm_open_shared_handle(-1, hShare, &bo, &off, &pitch, &sz);\n"
-        "      dxres->Release();\n"
-        "   }\n"
-        "   if (bo == 0 || pitch != info->linear_stride || sz < info->linear_size) {\n"
-        "      stex->Release();\n"
-        "      return VK_ERROR_OUT_OF_DEVICE_MEMORY;\n"
-        "   }\n"
-        "   wimg->d3d11.shared_tex = stex;\n"
-        "   wimg->d3d11.gem_name = bo;\n\n"
         "   const VkBufferCreateInfo buffer_info = {\n"
         "      VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0,\n"
         "      info->linear_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,\n"
@@ -1567,21 +2221,39 @@ def main() -> None:
         "      return result;\n\n"
         "   VkMemoryRequirements reqs;\n"
         "   wsi->GetBufferMemoryRequirements(drv_chain->device, image->blit.buffer, &reqs);\n"
-        "   VkImportMemoryFdInfoKHR import_info = {\n"
-        "      VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL,\n"
+        "   const VkExportMemoryAllocateInfo export_info = {\n"
+        "      VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, NULL,\n"
         "      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,\n"
-        "      (int)(0x40000000u | bo),\n"
         "   };\n"
-        "   VkMemoryAllocateInfo buf_mem_info = {\n"
-        "      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import_info,\n"
-        "      sz, info->select_blit_dst_memory_type(wsi, reqs.memoryTypeBits),\n"
+        "   const VkMemoryAllocateInfo buf_mem_info = {\n"
+        "      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &export_info,\n"
+        "      reqs.size, info->select_image_memory_type(wsi, reqs.memoryTypeBits),\n"
         "   };\n"
+        "   /* Allocate WC scanout pages so DPU9 reads GPU writes coherently with zero white flashing. */\n"
+        "   fd_wddm_set_scanout_hint(chain->d3d11.fd, 1);\n"
         "   result = wsi->AllocateMemory(drv_chain->device, &buf_mem_info, &drv_chain->alloc, &image->blit.memory);\n"
+        "   fd_wddm_set_scanout_hint(chain->d3d11.fd, 0);\n"
         "   if (result != VK_SUCCESS)\n"
         "      return result;\n"
-        "   result = wsi->BindBufferMemory(drv_chain->device, image->blit.buffer, image->blit.memory, off);\n"
+        "   result = wsi->BindBufferMemory(drv_chain->device, image->blit.buffer, image->blit.memory, 0);\n"
         "   if (result != VK_SUCCESS)\n"
         "      return result;\n\n"
+        "   VkMemoryGetFdInfoKHR get_fd = {\n"
+        "      VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL,\n"
+        "      image->blit.memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,\n"
+        "   };\n"
+        "   int bo_fd = -1;\n"
+        "   result = wsi->GetMemoryFdKHR(drv_chain->device, &get_fd, &bo_fd);\n"
+        "   if (result != VK_SUCCESS || bo_fd <= 0)\n"
+        "      return result != VK_SUCCESS ? result : VK_ERROR_OUT_OF_DEVICE_MEMORY;\n"
+        "   uint32_t bo = (uint32_t)bo_fd;\n"
+        "   wimg->wddm.gem_bo = bo;\n"
+        "   wimg->wddm.presented = false;\n"
+        "   if (chain->d3d11.created_images < A740_WSI_SHELL_MAX_BUFFERS)\n"
+        "      chain->d3d11.gem_bos[chain->d3d11.created_images++] = bo;\n"
+        "   chain->d3d11.scanout_pitch = info->linear_stride;\n"
+        "   chain->d3d11.scanout_size = (uint32_t)reqs.size;\n"
+        "   chain->d3d11.scanout_off = 0u;\n\n"
         "   wsi->GetImageMemoryRequirements(drv_chain->device, image->image, &reqs);\n"
         "   const VkMemoryDedicatedAllocateInfo mem_ded = {\n"
         "      VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, image->image, VK_NULL_HANDLE,\n"
@@ -1600,9 +2272,9 @@ def main() -> None:
         "   return VK_SUCCESS;\n"
         "}\n\n"
         "static VkResult\n"
-        "wsi_create_wddm_linear_image_mem(const struct wsi_swapchain *drv_chain,\n"
-        "                                 const struct wsi_image_info *info,\n"
-        "                                 struct wsi_image *image)\n"
+        "wsi_create_wddm_direct_linear_mem(const struct wsi_swapchain *drv_chain,\n"
+        "                                  const struct wsi_image_info *info,\n"
+        "                                  struct wsi_image *image)\n"
         "{\n"
         "   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;\n"
         "   struct wsi_win32_image *wimg = container_of(image, struct wsi_win32_image, base);\n"
@@ -1612,54 +2284,55 @@ def main() -> None:
         "   VkSubresourceLayout layout;\n"
         "   VkImageSubresource subres = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };\n"
         "   wsi->GetImageSubresourceLayout(drv_chain->device, image->image, &subres, &layout);\n"
-        "   if (layout.offset != 0 || layout.rowPitch != info->linear_stride || reqs.size > chain->d3d11.shared_size)\n"
+        "   if (layout.offset != 0 || layout.rowPitch == 0 || reqs.size == 0)\n"
         "      return VK_ERROR_OUT_OF_DEVICE_MEMORY;\n\n"
-        "   ID3D11Texture2D *stex = NULL;\n"
-        "   unsigned bo = 0, off = 0, pitch = 0, sz = 0;\n"
-        "   if (FAILED(chain->d3d11.dev->CreateTexture2D(&chain->d3d11.tex_desc, NULL, &stex)) || !stex)\n"
-        "      return VK_ERROR_OUT_OF_DEVICE_MEMORY;\n"
-        "   IDXGIResource *dxres = NULL;\n"
-        "   if (SUCCEEDED(stex->QueryInterface(WSI_IID_IDXGIResource, (void **)&dxres)) && dxres) {\n"
-        "      HANDLE hShare = NULL;\n"
-        "      if (SUCCEEDED(dxres->GetSharedHandle(&hShare)) && hShare)\n"
-        "         fd_wddm_open_shared_handle(-1, hShare, &bo, &off, &pitch, &sz);\n"
-        "      dxres->Release();\n"
-        "   }\n"
-        "   if (bo == 0 || off != 0 || pitch != info->linear_stride || sz < reqs.size) {\n"
-        "      stex->Release();\n"
-        "      return VK_ERROR_OUT_OF_DEVICE_MEMORY;\n"
-        "   }\n"
-        "   wimg->d3d11.shared_tex = stex;\n"
-        "   wimg->d3d11.gem_name = bo;\n\n"
-        "   VkImportMemoryFdInfoKHR import_info = {\n"
-        "      VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL,\n"
+        "   const VkExportMemoryAllocateInfo export_info = {\n"
+        "      VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, NULL,\n"
         "      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,\n"
-        "      (int)(0x40000000u | bo),\n"
         "   };\n"
         "   const VkMemoryDedicatedAllocateInfo mem_ded = {\n"
-        "      VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &import_info,\n"
+        "      VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &export_info,\n"
         "      image->image, VK_NULL_HANDLE,\n"
         "   };\n"
-        "   VkMemoryAllocateInfo img_mem_info = {\n"
+        "   const VkMemoryAllocateInfo img_mem_info = {\n"
         "      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &mem_ded,\n"
-        "      sz, info->select_image_memory_type(wsi, reqs.memoryTypeBits),\n"
+        "      reqs.size, info->select_image_memory_type(wsi, reqs.memoryTypeBits),\n"
         "   };\n"
+        "   /* Allocate WC scanout pages so DPU9 reads GPU writes coherently with zero white flashing. */\n"
+        "   fd_wddm_set_scanout_hint(chain->d3d11.fd, 1);\n"
         "   VkResult result = wsi->AllocateMemory(drv_chain->device, &img_mem_info, &drv_chain->alloc, &image->memory);\n"
-        "   if (result != VK_SUCCESS) {\n"
-        "      stex->Release();\n"
-        "      wimg->d3d11.shared_tex = NULL;\n"
-        "      return result;\n"
+        "   fd_wddm_set_scanout_hint(chain->d3d11.fd, 0);\n"
+        "   if (result != VK_SUCCESS)\n"
+        "      return result;\n\n"
+        "   VkMemoryGetFdInfoKHR get_fd = {\n"
+        "      VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL,\n"
+        "      image->memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,\n"
+        "   };\n"
+        "   int bo_fd = -1;\n"
+        "   result = wsi->GetMemoryFdKHR(drv_chain->device, &get_fd, &bo_fd);\n"
+        "   if (result != VK_SUCCESS || bo_fd <= 0) {\n"
+        "      wsi->FreeMemory(drv_chain->device, image->memory, &drv_chain->alloc);\n"
+        "      image->memory = VK_NULL_HANDLE;\n"
+        "      return result != VK_SUCCESS ? result : VK_ERROR_OUT_OF_DEVICE_MEMORY;\n"
         "   }\n"
+        "   uint32_t bo = (uint32_t)bo_fd;\n"
+        "   wimg->wddm.gem_bo = bo;\n"
+        "   wimg->wddm.presented = false;\n"
+        "   if (chain->d3d11.created_images < A740_WSI_SHELL_MAX_BUFFERS)\n"
+        "      chain->d3d11.gem_bos[chain->d3d11.created_images++] = bo;\n"
+        "   chain->d3d11.scanout_pitch = (uint32_t)layout.rowPitch;\n"
+        "   chain->d3d11.scanout_size = (uint32_t)reqs.size;\n"
+        "   chain->d3d11.scanout_off = 0u;\n"
         "   image->num_planes = 1;\n"
-        "   image->sizes[0] = info->linear_size;\n"
-        "   image->row_pitches[0] = info->linear_stride;\n"
+        "   image->sizes[0] = (uint32_t)reqs.size;\n"
+        "   image->row_pitches[0] = (uint32_t)layout.rowPitch;\n"
         "   image->offsets[0] = 0;\n"
         "   return VK_SUCCESS;\n"
         "}\n"
         "#endif\n\n"
         "static VkResult\n"
         "wsi_win32_image_init(VkDevice device_h,\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: add zero-copy D3D11 DXGI flip-model helpers",
+        "src/vulkan/wsi/wsi_common_win32.cpp: add direct zero-copy WSI Present-Only shell helpers (no CopyResource fallback)",
     )
     replace_once(
         wsi_win32,
@@ -1669,33 +2342,47 @@ def main() -> None:
         "   if (chain->dxgi)\n"
         "      return VK_SUCCESS;\n"
         "#ifdef FD_WDDM\n"
-        "   if (chain->d3d11.active)\n"
+        "   if (!chain->wsi->wsi->sw)\n"
         "      return VK_SUCCESS;\n"
         "#endif\n\n"
         "   if (!chain->chain_dc)\n"
         "      chain->chain_dc = GetDC(chain->wnd);\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: skip GDI DIB when D3D11 active and avoid GetDC leak",
+        "src/vulkan/wsi/wsi_common_win32.cpp: skip GDI DIB on FD_WDDM hardware WSI and avoid GetDC leak",
     )
     replace_once(
         wsi_win32,
-        "   if (image->dxgi.swapchain_res)\n"
-        "      image->dxgi.swapchain_res->Release();\n",
-        "   if (image->dxgi.swapchain_res)\n"
-        "      image->dxgi.swapchain_res->Release();\n"
+        "   if (chain->status == VK_ERROR_SURFACE_LOST_KHR)\n"
+        "      return chain->status;\n",
         "#ifdef FD_WDDM\n"
-        "   if (image->d3d11.shared_tex) {\n"
-        "      image->d3d11.shared_tex->Release();\n"
-        "      image->d3d11.shared_tex = NULL;\n"
+        "   VkResult status = wsi_win32_get_status(chain);\n"
+        "#else\n"
+        "   VkResult status = chain->status;\n"
+        "#endif\n"
+        "   if (status == VK_ERROR_SURFACE_LOST_KHR)\n"
+        "      return status;\n",
+        "Win32 WSI: synchronize release with async presentation errors",
+    )
+    replace_once(
+        wsi_win32,
+        "   if (image->dxgi.swapchain_res)\n",
+        "#ifdef FD_WDDM\n"
+        "   if (image->wddm.idle_event) {\n"
+        "      if (image->wddm.idle_pending)\n"
+        "         WaitForSingleObject(image->wddm.idle_event, INFINITE);\n"
+        "      CloseHandle(image->wddm.idle_event);\n"
+        "      image->wddm.idle_event = NULL;\n"
         "   }\n"
-        "#endif\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: release D3D11 shared texture on image destroy",
+        "#endif\n"
+        "   if (image->dxgi.swapchain_res)\n",
+        "Win32 WSI: drain pending scanout work before destroying the image",
     )
     replace_once(
         wsi_win32,
-        "   DeleteDC(chain->chain_dc);\n",
-        "   if (chain->chain_dc)\n"
-        "      ReleaseDC(chain->wnd, chain->chain_dc);\n"
+        "   for (uint32_t i = 0; i < chain->base.image_count; i++)\n"
+        "      wsi_win32_image_finish(chain, allocator, &chain->images[i]);\n",
         "#ifdef FD_WDDM\n"
+        "   wsi_win32_d3d11_async_stop(chain);\n"
+        "   /* Detach DXGI before freeing the GEM allocations it names. */\n"
         "   if (chain->d3d11.ctx) {\n"
         "      chain->d3d11.ctx->ClearState();\n"
         "      chain->d3d11.ctx->Flush();\n"
@@ -1703,9 +2390,24 @@ def main() -> None:
         "   if (chain->d3d11.sc) chain->d3d11.sc->Release();\n"
         "   if (chain->d3d11.ctx) chain->d3d11.ctx->Release();\n"
         "   if (chain->d3d11.dev) chain->d3d11.dev->Release();\n"
+        "   if (chain->d3d11.shell) {\n"
+        "      free(chain->d3d11.shell);\n"
+        "      chain->d3d11.shell = NULL;\n"
+        "   }\n"
         "   if (chain->d3d11.d3d11_mod) FreeLibrary(chain->d3d11.d3d11_mod);\n"
-        "#endif\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: fix ReleaseDC leak and cleanup D3D11 DXGI swapchain",
+        "   if (chain->d3d11.umd_mod_owned && chain->d3d11.umd_mod)\n"
+        "      FreeLibrary(chain->d3d11.umd_mod);\n"
+        "#endif\n\n"
+        "   for (uint32_t i = 0; i < chain->base.image_count; i++)\n"
+        "      wsi_win32_image_finish(chain, allocator, &chain->images[i]);\n",
+        "Win32 WSI: drain presentation and detach the shell before freeing its BOs",
+    )
+    replace_once(
+        wsi_win32,
+        "   DeleteDC(chain->chain_dc);\n",
+        "   if (chain->chain_dc)\n"
+        "      ReleaseDC(chain->wnd, chain->chain_dc);\n",
+        "Win32 WSI: release the window DC",
     )
     replace_once(
         wsi_win32,
@@ -1731,6 +2433,11 @@ def main() -> None:
         "      return false;\n"
         "#ifdef FD_WDDM\n"
         "   uint32_t start = chain->next_image_index % count;\n"
+        "   if (chain->d3d11.active && chain->d3d11.shell) {\n"
+        "      start = wsi_win32_current_slot(chain);\n"
+        "      if (start >= count)\n"
+        "         start = 0; /* present_exec will reject the stale shell */\n"
+        "   }\n"
         "#else\n"
         "   uint32_t start = 0;\n"
         "#endif\n"
@@ -1747,17 +2454,44 @@ def main() -> None:
         "   }\n"
         "   return false;\n"
         "}\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: round-robin swapchain image acquisition to prevent single-buffer stalls & shared_tex races",
+        "src/vulkan/wsi/wsi_common_win32.cpp: lock swapchain image acquisition phase to DXGI RotateResourceIdentities",
+    )
+    replace_once(
+        wsi_win32,
+        """wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
+                                        const VkAcquireNextImageInfoKHR *info,
+                                        uint32_t *out_image_index)
+""",
+        """wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
+                                        const VkAcquireNextImageInfoKHR *info,
+                                        uint32_t *out_image_index,
+                                        uint64_t deadline = 0)
+""",
+        "Win32 WSI: share the acquire deadline with the CPU image wait",
+    )
+    replace_once(
+        wsi_win32,
+        "   const uint64_t abs_timeout = os_time_get_absolute_timeout(info->timeout);\n",
+        "   const uint64_t abs_timeout = deadline ? deadline : os_time_get_absolute_timeout(info->timeout);\n",
+        "Win32 WSI: preserve the original deadline across wakeups",
     )
     replace_once(
         wsi_win32,
         "   /* Bail early if the swapchain is broken */\n"
         "   if (chain->status != VK_SUCCESS)\n"
         "      return chain->status;\n\n"
-        "   /* acquire timeout has to be explicitly handled for sw wsi */\n",
+        "   /* acquire timeout has to be explicitly handled for sw wsi */\n"
+        "   if (!chain->dxgi)\n"
+        "      return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);\n",
         "   /* Bail early if the swapchain is broken */\n"
+        "#ifdef FD_WDDM\n"
+        "   VkResult cur_st = wsi_win32_get_status(chain);\n"
+        "   if (cur_st != VK_SUCCESS)\n"
+        "      return cur_st;\n"
+        "#else\n"
         "   if (chain->status != VK_SUCCESS)\n"
-        "      return chain->status;\n\n"
+        "      return chain->status;\n"
+        "#endif\n\n"
         "#ifdef FD_WDDM\n"
         "   if (chain->d3d11.active && chain->wnd) {\n"
         "      RECT cr = { 0, 0, 0, 0 };\n"
@@ -1768,9 +2502,38 @@ def main() -> None:
         "            return VK_ERROR_OUT_OF_DATE_KHR;\n"
         "      }\n"
         "   }\n"
+        "   if (chain->d3d11.active) {\n"
+        """      // Charge both the image wait and scanout to the same monotonic deadline.
+      const uint64_t deadline = os_time_get_absolute_timeout(info->timeout);
+      uint32_t index;
+      int64_t start = fd_wddm_trace_begin();
+      mtx_lock(&chain->acquire_mutex);
+      VkResult ar = wsi_win32_acquire_idle_cpu_image_locked(chain, info, &index, deadline);
+      mtx_unlock(&chain->acquire_mutex);
+      fd_wddm_trace_end(FD_WDDM_ACQUIRE, start);
+      if (ar != VK_SUCCESS)
+         return ar;
+      auto *image = &chain->images[index];
+      ar = wsi_win32_get_status(chain);
+      if (ar == VK_SUCCESS)
+         ar = wsi_win32_wait_scanout(image, info->timeout, deadline);
+      if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_ERROR_DEVICE_LOST)
+         wsi_win32_set_status(chain, ar);
+"""
+        "      if (ar == VK_SUCCESS)\n"
+        "         ar = wsi_win32_get_status(chain);\n"
+        "      if (ar != VK_SUCCESS) {\n"
+        "         wsi_win32_set_image_idle(chain, image);\n"
+        "         return ar;\n"
+        "      }\n"
+        "      *image_index = index;\n"
+        "      return VK_SUCCESS;\n"
+        "   }\n"
         "#endif\n\n"
-        "   /* acquire timeout has to be explicitly handled for sw wsi */\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: detect HWND resize/fullscreen in acquire_next_image",
+        "   /* acquire timeout has to be explicitly handled for sw wsi */\n"
+        "   if (!chain->dxgi)\n"
+        "      return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: detect HWND resize and enforce DPU9 scanout-idle barrier on acquire",
     )
     replace_once(
         wsi_win32,
@@ -1784,146 +2547,53 @@ def main() -> None:
         "      wsi_win32_set_image_idle(chain, image);\n"
         "      return VK_ERROR_OUT_OF_DATE_KHR;\n"
         "   }\n"
-        "   if (chain->d3d11.active && chain->d3d11.sc && image->d3d11.shared_tex) {\n"
-        "      HWND fg = GetForegroundWindow();\n"
-        "      bool focused = (!chain->wnd || fg == chain->wnd || fg == GetAncestor(chain->wnd, GA_ROOT));\n"
-        "      /* When an exact fullscreen-sized borderless window (Direct Flip / iFlip candidate)\n"
-        "       * loses foreground focus (e.g. Windows 11 Start Menu / SearchHost / Lock Screen),\n"
-        "       * continuing to call IDXGISwapChain::Present() causes DWM/dxgkrnl to alternate 1:1\n"
-        "       * between DWM's composited primary and the app's Direct Flip surface (72Hz flicker).\n"
-        "       * Pause Present while unfocused & covering the monitor plus a 650ms settle window\n"
-        "       * after regaining focus so the Start Menu fade-out completes cleanly. */\n"
-        "      if (chain->wnd) {\n"
-        "         if (!focused) {\n"
-        "            HMONITOR mon = MonitorFromWindow(chain->wnd, MONITOR_DEFAULTTONEAREST);\n"
-        "            MONITORINFO mi = { sizeof(mi) };\n"
-        "            RECT wr = { 0, 0, 0, 0 };\n"
-        "            if (mon && GetMonitorInfoA(mon, &mi) && GetWindowRect(chain->wnd, &wr)) {\n"
-        "               int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;\n"
-        "               int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;\n"
-        "               int win_w = wr.right - wr.left;\n"
-        "               int win_h = wr.bottom - wr.top;\n"
-        "               if (win_w == mon_w && win_h == mon_h) {\n"
-        "                  chain->d3d11.unfocused_until_ms = GetTickCount64() + 650ULL;\n"
-        "                  Sleep(16);\n"
-        "                  wsi_win32_set_image_idle(chain, image);\n"
-        "                  chain->status = VK_SUCCESS;\n"
-        "                  return VK_SUCCESS;\n"
-        "               }\n"
-        "            }\n"
-        "         } else if (chain->d3d11.unfocused_until_ms != 0) {\n"
-        "            if (GetTickCount64() < chain->d3d11.unfocused_until_ms) {\n"
-        "               Sleep(16);\n"
-        "               wsi_win32_set_image_idle(chain, image);\n"
-        "               chain->status = VK_SUCCESS;\n"
-        "               return VK_SUCCESS;\n"
-        "            }\n"
-        "            chain->d3d11.unfocused_until_ms = 0;\n"
-        "         }\n"
-        "      }\n"
-        "      UINT sync_int = (chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR || !focused) ? 1u : 0u;\n"
-        "      if (chain->d3d11.qpc_freq == 0) {\n"
-        "         LARGE_INTEGER fq;\n"
-        "         QueryPerformanceFrequency(&fq);\n"
-        "         chain->d3d11.qpc_freq = fq.QuadPart > 0 ? fq.QuadPart : 10000000LL;\n"
-        "      }\n"
-        "      int64_t now_qpc = 0;\n"
-        "      UINT cur_sync_refresh = 0u;\n"
-        "      if (sync_int == 0u) {\n"
-        "         uint64_t now_ms = GetTickCount64();\n"
-        "         if (chain->d3d11.min_copy_qpc == 0 || (now_ms - chain->d3d11.refresh_check_ms) >= 2000ULL) {\n"
-        "            uint32_t hz = 144u;\n"
-        "            if (chain->wnd) {\n"
-        "               HMONITOR mon = MonitorFromWindow(chain->wnd, MONITOR_DEFAULTTONEAREST);\n"
-        "               MONITORINFOEXA mix;\n"
-        "               memset(&mix, 0, sizeof(mix));\n"
-        "               mix.cbSize = sizeof(mix);\n"
-        "               if (mon && GetMonitorInfoA(mon, (LPMONITORINFO)&mix)) {\n"
-        "                  DEVMODEA dm;\n"
-        "                  memset(&dm, 0, sizeof(dm));\n"
-        "                  dm.dmSize = sizeof(dm);\n"
-        "                  if (EnumDisplaySettingsA(mix.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&\n"
-        "                      dm.dmDisplayFrequency >= 30u && dm.dmDisplayFrequency <= 500u) {\n"
-        "                     hz = (uint32_t)dm.dmDisplayFrequency;\n"
-        "                  }\n"
-        "               }\n"
-        "            }\n"
-        "            /* Safety ceiling (120% of 1 VBlank): strictly > 1 VBlank interval so it never\n"
-        "             * triggers prematurely when phase-locked right after VBlank, letting hardware\n"
-        "             * SyncRefreshCount drive exact 1.000x refresh pacing without double-presents. */\n"
-        "            chain->d3d11.min_copy_qpc = (chain->d3d11.qpc_freq * 120LL) / ((int64_t)hz * 100LL);\n"
-        "            chain->d3d11.refresh_check_ms = now_ms;\n"
-        "         }\n"
-        "         LARGE_INTEGER qc;\n"
-        "         QueryPerformanceCounter(&qc);\n"
-        "         now_qpc = qc.QuadPart;\n"
-        "         DXGI_FRAME_STATISTICS fs;\n"
-        "         memset(&fs, 0, sizeof(fs));\n"
-        "         bool have_stats = SUCCEEDED(chain->d3d11.sc->GetFrameStatistics(&fs)) && fs.SyncRefreshCount != 0u;\n"
-        "         if (have_stats) {\n"
-        "            cur_sync_refresh = fs.SyncRefreshCount;\n"
-        "            if (chain->d3d11.last_present_qpc != 0 &&\n"
-        "                cur_sync_refresh == chain->d3d11.last_sync_refresh &&\n"
-        "                (now_qpc - chain->d3d11.last_present_qpc) < chain->d3d11.min_copy_qpc) {\n"
-        "               wsi_win32_set_image_idle(chain, image);\n"
-        "               chain->status = VK_SUCCESS;\n"
-        "               return VK_SUCCESS;\n"
-        "            }\n"
-        "         } else if (chain->d3d11.last_present_qpc != 0 &&\n"
-        "                    (now_qpc - chain->d3d11.last_present_qpc) < ((chain->d3d11.min_copy_qpc * 95LL) / 120LL)) {\n"
-        "            wsi_win32_set_image_idle(chain, image);\n"
-        "            chain->status = VK_SUCCESS;\n"
-        "            return VK_SUCCESS;\n"
-        "         }\n"
-        "      }\n"
-        "      if (chain->base.fences && chain->base.fences[image_index]) {\n"
-        "         VK_FROM_HANDLE(vk_fence, fence, chain->base.fences[image_index]);\n"
-        "         struct vk_device *vk_dev = vk_device_from_handle(chain->base.device);\n"
-        "         if (fence && vk_dev) {\n"
-        "            (void)vk_sync_wait(vk_dev, vk_fence_get_active_sync(fence), 0,\n"
-        "                               VK_SYNC_WAIT_PENDING,\n"
-        "                               os_time_get_absolute_timeout(500000000ULL));\n"
-        "         }\n"
-        "      }\n"
-        "      ID3D11Texture2D *bb = NULL;\n"
-        "      if (SUCCEEDED(chain->d3d11.sc->GetBuffer(0, WSI_IID_ID3D11Texture2D, (void **)&bb)) && bb) {\n"
-        "         chain->d3d11.ctx->CopyResource(bb, image->d3d11.shared_tex);\n"
-        "         bb->Release();\n"
-        "      }\n"
-        "      UINT pflags = (focused &&\n"
-        "                     chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&\n"
-        "                     (chain->d3d11.sc_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))\n"
-        "         ? DXGI_PRESENT_ALLOW_TEARING : 0u;\n"
-        "      UINT try_flags = (sync_int == 0u) ? (pflags | 0x00000008u /* DXGI_PRESENT_DO_NOT_WAIT */) : pflags;\n"
-        "      HRESULT hr = chain->d3d11.sc->Present(sync_int, try_flags);\n"
-        "      if (hr == (HRESULT)0x887A000AL /* DXGI_ERROR_WAS_STILL_DRAWING */) {\n"
-        "         hr = S_OK;\n"
-        "         if (sync_int == 0u && now_qpc != 0) {\n"
-        "            /* Back off until next VBlank instead of flooding ring=2 with redundant blits. */\n"
-        "            chain->d3d11.last_present_qpc = now_qpc;\n"
-        "            chain->d3d11.last_sync_refresh = cur_sync_refresh;\n"
-        "         }\n"
-        "      } else {\n"
-        "         if (FAILED(hr) && try_flags != 0u)\n"
-        "            hr = chain->d3d11.sc->Present(sync_int, 0);\n"
-        "         if (SUCCEEDED(hr) && sync_int == 0u) {\n"
-        "            LARGE_INTEGER post_qc;\n"
-        "            QueryPerformanceCounter(&post_qc);\n"
-        "            chain->d3d11.last_present_qpc = post_qc.QuadPart;\n"
-        "            DXGI_FRAME_STATISTICS post_fs;\n"
-        "            memset(&post_fs, 0, sizeof(post_fs));\n"
-        "            if (SUCCEEDED(chain->d3d11.sc->GetFrameStatistics(&post_fs)) && post_fs.SyncRefreshCount != 0u)\n"
-        "               chain->d3d11.last_sync_refresh = post_fs.SyncRefreshCount;\n"
-        "            else\n"
-        "               chain->d3d11.last_sync_refresh = cur_sync_refresh;\n"
-        "         }\n"
-        "      }\n"
-        "      wsi_win32_set_image_idle(chain, image);\n"
-        "      if (FAILED(hr)) {\n"
-        "         chain->status = VK_ERROR_OUT_OF_DATE_KHR;\n"
-        "         return chain->status;\n"
-        "      }\n"
-        "      chain->status = VK_SUCCESS;\n"
+        "   if (chain->d3d11.active && chain->d3d11.sc) {\n"
+        """      auto &d = chain->d3d11;
+      // DRAWING -> QUEUED prevents reacquire/reset of this per-image
+      // throttle fence until the consumer returns the image under acquire_mutex.
+      const a740_present job = { image_index, image->base.present_serial,
+         chain->base.fences ? chain->base.fences[image_index] : VK_NULL_HANDLE,
+         image->wddm.gem_bo, chain->base.present_mode };
+      mtx_lock(&chain->acquire_mutex);
+      image->state = WSI_IMAGE_QUEUED;
+      mtx_unlock(&chain->acquire_mutex);
+      if (d.async_init) {
+         VK_FROM_HANDLE(vk_fence, fence, job.fence);
+         auto *dev = vk_device_from_handle(chain->base.device);
+         VkResult pw = VK_SUCCESS;
+         if (!fence || vk_device_is_lost(dev))
+            pw = VK_ERROR_DEVICE_LOST;
+         else if (fence->temporary || fence->permanent.flags ||
+                  image->base.wddm_materialized != job.fence ||
+                  image->base.wddm_serial != job.present_serial)
+            pw = vk_sync_wait(dev, vk_fence_get_active_sync(fence), 0,
+                              VK_SYNC_WAIT_PENDING, os_time_get_absolute_timeout(500000000ULL));
+         if (pw != VK_SUCCESS)
+            wsi_win32_set_status(chain, pw == VK_ERROR_DEVICE_LOST ? pw : VK_ERROR_OUT_OF_DATE_KHR);
+
+         EnterCriticalSection(&d.async_lock);
+         if (d.occupied >= d.depth) {
+            int64_t start = fd_wddm_trace_begin();
+            while (d.occupied >= d.depth && !d.async_stop && chain->status == VK_SUCCESS)
+               SleepConditionVariableCS(&d.async_cv_done, &d.async_lock, INFINITE);
+            fd_wddm_trace_end(FD_WDDM_QUEUE_FULL, start);
+         }
+         if (chain->status != VK_SUCCESS || d.async_stop) {
+            VkResult err = d.async_stop ? VK_ERROR_OUT_OF_DATE_KHR : chain->status;
+            LeaveCriticalSection(&d.async_lock);
+            wsi_win32_set_image_idle(chain, image);
+            return err;
+         }
+         d.jobs[(d.head + d.occupied) % ARRAY_SIZE(d.jobs)] = job;
+         ++d.occupied;
+         WakeConditionVariable(&d.async_cv_work);
+         LeaveCriticalSection(&d.async_lock);
+      } else {
+         VkResult pr = wsi_win32_finish_present(chain, job);
+         if (pr != VK_SUCCESS)
+            return pr;
+      }
+"""
         "      if (chain->wnd) {\n"
         "         RECT cr = { 0, 0, 0, 0 };\n"
         "         if (GetClientRect(chain->wnd, &cr)) {\n"
@@ -1939,7 +2609,26 @@ def main() -> None:
         "      chain->wsi->wsi->WaitForFences(chain->base.device, 1, &chain->base.fences[image_index], VK_TRUE, 2000000000ULL);\n"
         "#endif\n\n"
         "   char *ptr = (char *)image->base.cpu_map;\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: zero-copy DXGI Present (with acquire_cond wakeup + HWND resize detection) + synced GDI DIB fallback",
+        "src/vulkan/wsi/wsi_common_win32.cpp: direct zero-copy DXGI Present without CopyResource or shared_tex",
+    )
+    replace_once(
+        wsi_win32,
+        "   const unsigned num_images = create_info->minImageCount;\n",
+        "#ifdef FD_WDDM\n"
+        "   unsigned num_images = create_info->minImageCount;\n"
+        "   if (!wsi_device->sw) {\n"
+        "      VkPresentModeKHR pm = wsi_swapchain_get_present_mode(wsi_device, create_info);\n"
+        "      unsigned min_bufs = (pm == VK_PRESENT_MODE_IMMEDIATE_KHR ||\n"
+        "                           pm == VK_PRESENT_MODE_MAILBOX_KHR) ? fd_wddm_wsi_buffer_count() : 3u;\n"
+        "      if (num_images < min_bufs)\n"
+        "         num_images = min_bufs;\n"
+        "      if (num_images > A740_WSI_SHELL_MAX_BUFFERS)\n"
+        "         num_images = A740_WSI_SHELL_MAX_BUFFERS;\n"
+        "   }\n"
+        "#else\n"
+        "   const unsigned num_images = create_info->minImageCount;\n"
+        "#endif\n",
+        "src/vulkan/wsi/wsi_common_win32.cpp: align Vulkan swapchain image count 1:1 with DXGI FLIP_DISCARD backbuffers",
     )
     replace_once(
         wsi_win32,
@@ -1947,6 +2636,14 @@ def main() -> None:
         "      result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);\n"
         "      if (result != VK_SUCCESS)\n"
         "         goto fail;\n"
+        "   }\n\n"
+        "   for (uint32_t image = 0; image < num_images; image++) {\n"
+        "      result = wsi_win32_image_init(device, chain,\n"
+        "                                    create_info, allocator,\n"
+        "                                    &chain->images[image]);\n"
+        "      if (result != VK_SUCCESS)\n"
+        "         goto fail;\n\n"
+        "      chain->base.image_count++;\n"
         "   }\n",
         "   if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {\n"
         "      result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);\n"
@@ -1954,27 +2651,39 @@ def main() -> None:
         "         goto fail;\n"
         "   }\n"
         "#ifdef FD_WDDM\n"
-        "   else if (!wsi_device->sw && chain->base.blit.type == WSI_SWAPCHAIN_BUFFER_BLIT &&\n"
-        "            wsi_win32_init_d3d11_dxgi(chain, surface, create_info->oldSwapchain,\n"
-        "                                      surface->base.hwnd, create_info->imageExtent,\n"
-        "                                      num_images, create_info->imageFormat)) {\n"
-        "      chain->base.image_info.linear_stride = chain->d3d11.shared_pitch;\n"
-        "      chain->base.image_info.linear_size = chain->d3d11.shared_size;\n"
-        "      chain->base.image_info.create_mem = wsi_create_wddm_buffer_image_mem;\n\n"
-        "      /* Zero-blit fast path: for transfer-only BGRA8/RGBA8 swapchains (e.g. Minecraft 26.3 RenderPearl),\n"
-        "       * back swapchain VkImage directly with the shared D3D11 linear BO when Turnip's natural\n"
-        "       * linear rowPitch matches shared_pitch. Eliminates 1 full-screen GPU copy + 1 KMD submit/frame. */\n"
-        "      bool zero_blit_eligible =\n"
-        "         (create_info->imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||\n"
-        "          create_info->imageFormat == VK_FORMAT_B8G8R8A8_SRGB ||\n"
-        "          create_info->imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||\n"
-        "          create_info->imageFormat == VK_FORMAT_R8G8B8A8_SRGB) &&\n"
-        "         (image_usage & ~(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) == 0 &&\n"
-        "         chain->d3d11.shared_off == 0;\n"
-        "      if (zero_blit_eligible) {\n"
+        "   else if (!wsi_device->sw && chain->base.blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {\n"
+        "      chain->d3d11.fd = tu_wsi_wddm_fd(device);\n"
+        "      if (chain->d3d11.fd < 0) {\n"
+        "         result = VK_ERROR_INITIALIZATION_FAILED;\n"
+        "         goto fail;\n"
+        "      }\n"
+        "      uint32_t bpp = 4u;\n"
+        "      (void)wsi_win32_vk_to_dxgi_format(create_info->imageFormat, &bpp);\n"
+        "      /* Keep scanout linear. For A/B testing use Mesa's normal optimal image\n"
+        "       * and GPU copy to the linear BO with MESA_VK_WSI_DEBUG=buffer. */\n"
+        "      bool linear_ok = create_info->imageArrayLayers == 1u && !(WSI_DEBUG & WSI_DEBUG_BUFFER);\n"
+        "      if (linear_ok) {\n"
+        "         VkFormatProperties fp;\n"
+        "         memset(&fp, 0, sizeof(fp));\n"
+        "         wsi_device->GetPhysicalDeviceFormatProperties(\n"
+        "            wsi_device->pdevice, create_info->imageFormat, &fp);\n"
+        "         VkFormatFeatureFlags req_ff = 0;\n"
+        "         if (image_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)\n"
+        "            req_ff |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;\n"
+        "         if (image_usage & VK_IMAGE_USAGE_SAMPLED_BIT)\n"
+        "            req_ff |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;\n"
+        "         if (image_usage & VK_IMAGE_USAGE_STORAGE_BIT)\n"
+        "            req_ff |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;\n"
+        "         if (image_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)\n"
+        "            req_ff |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;\n"
+        "         if (image_usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)\n"
+        "            req_ff |= VK_FORMAT_FEATURE_TRANSFER_DST_BIT;\n"
+        "         if ((fp.linearTilingFeatures & req_ff) != req_ff)\n"
+        "            linear_ok = false;\n"
+        "      }\n"
+        "      if (linear_ok) {\n"
         "         VkImageCreateInfo probe_ci = chain->base.image_info.create;\n"
         "         probe_ci.tiling = VK_IMAGE_TILING_LINEAR;\n"
-        "         probe_ci.pNext = NULL;\n"
         "         VkImage probe_img = VK_NULL_HANDLE;\n"
         "         if (wsi_device->CreateImage(device, &probe_ci, allocator, &probe_img) == VK_SUCCESS) {\n"
         "            VkMemoryRequirements preqs;\n"
@@ -1984,19 +2693,50 @@ def main() -> None:
         "            wsi_device->GetImageSubresourceLayout(device, probe_img, &psub, &playout);\n"
         "            wsi_device->DestroyImage(device, probe_img, allocator);\n"
         "            if (playout.offset == 0 &&\n"
-        "                playout.rowPitch == chain->d3d11.shared_pitch &&\n"
-        "                preqs.size <= chain->d3d11.shared_size) {\n"
+        "                playout.rowPitch >= (VkDeviceSize)create_info->imageExtent.width * bpp &&\n"
+        "                preqs.size > 0) {\n"
         "               chain->base.blit.type = WSI_SWAPCHAIN_NO_BLIT;\n"
         "               chain->base.image_info.create.tiling = VK_IMAGE_TILING_LINEAR;\n"
         "               chain->base.image_info.wsi.blit_src = false;\n"
         "               chain->base.image_info.finish_create = NULL;\n"
-        "               chain->base.image_info.create_mem = wsi_create_wddm_linear_image_mem;\n"
+        "               chain->base.image_info.linear_stride = (uint32_t)playout.rowPitch;\n"
+        "               chain->base.image_info.linear_size = (uint32_t)preqs.size;\n"
+        "               chain->base.image_info.create_mem = wsi_create_wddm_direct_linear_mem;\n"
+        "            } else {\n"
+        "               linear_ok = false;\n"
         "            }\n"
+        "         } else {\n"
+        "            linear_ok = false;\n"
         "         }\n"
+        "      }\n"
+        "      if (!linear_ok) {\n"
+        "         uint32_t stride = (create_info->imageExtent.width * bpp + 255u) & ~255u;\n"
+        "         uint32_t lsize = (uint32_t)(((uint64_t)stride * create_info->imageExtent.height + 4095ULL) & ~4095ULL);\n"
+        "         chain->base.image_info.linear_stride = stride;\n"
+        "         chain->base.image_info.linear_size = lsize;\n"
+        "         chain->base.image_info.create_mem = wsi_create_wddm_direct_buffer_mem;\n"
+        "      }\n"
+        "   }\n"
+        "#endif\n\n"
+        "   for (uint32_t image = 0; image < num_images; image++) {\n"
+        "      result = wsi_win32_image_init(device, chain,\n"
+        "                                    create_info, allocator,\n"
+        "                                    &chain->images[image]);\n"
+        "      if (result != VK_SUCCESS)\n"
+        "         goto fail;\n\n"
+        "      chain->base.image_count++;\n"
+        "   }\n\n"
+        "#ifdef FD_WDDM\n"
+        "   if (!wsi_device->sw && image_params->image_type != WSI_IMAGE_TYPE_DXGI) {\n"
+        "      if (!wsi_win32_init_d3d11_dxgi(chain, surface, create_info->oldSwapchain,\n"
+        "                                     surface->base.hwnd, create_info->imageExtent,\n"
+        "                                     num_images, create_info->imageFormat)) {\n"
+        "         result = VK_ERROR_INITIALIZATION_FAILED;\n"
+        "         goto fail;\n"
         "      }\n"
         "   }\n"
         "#endif\n",
-        "src/vulkan/wsi/wsi_common_win32.cpp: wire D3D11 DXGI flip-model zero-copy path into swapchain creation",
+        "src/vulkan/wsi/wsi_common_win32.cpp: allocate Turnip scanout BOs first and bind directly to zero-copy WSI shell (no fallback)",
     )
     replace_once(
         wsi_win32,
@@ -2051,6 +2791,26 @@ def main() -> None:
 
     # 8c. src/freedreno/vulkan/tu_knl.cc: unmap, sync_cache, enumerate, try_create
     tu_knl_cc = root / "src/freedreno/vulkan/tu_knl.cc"
+    replace_once(
+        tu_knl_cc,
+        """   return queue->device->instance->knl->queue_submit(queue, submit,
+                                                     waits, wait_count,
+                                                     signals, signal_count,
+                                                     u_trace_submission_data);
+""",
+        """#ifdef FD_WDDM
+   int64_t start = fd_wddm_trace_begin();
+#endif
+   VkResult result = queue->device->instance->knl->queue_submit(
+      queue, submit, waits, wait_count, signals, signal_count, u_trace_submission_data);
+#ifdef FD_WDDM
+   if (start)
+      fd_wddm_trace_end(FD_WDDM_SUBMIT, start);
+#endif
+   return result;
+""",
+        "Turnip: time the kernel backend including BO list locking and marshaling",
+    )
     replace_once(
         tu_knl_cc,
         "   if (reserve) {\n"
@@ -2269,11 +3029,75 @@ def main() -> None:
     #     - GEM flink import + scoped zombie_vmas purge (zero vma_mutex deadlock!)
     #     - Fix sync_types[1] when native DRM_CAP_SYNCOBJ_TIMELINE is supported
     tu_msm_cc = root / "src/freedreno/vulkan/tu_knl_drm_msm.cc"
+    # Under WDDM the export contract also determines who owns the backing
+    # pages. The importer of a GEM name cannot make the producer's private
+    # KMT allocation resident, even if both use the same physical adapter.
+    replace_once(
+        tu_msm_cc,
+        "   if (dev->physical_device->has_vm_bind && !(flags & TU_BO_ALLOC_SHAREABLE))\n"
+        "      msm_flags |= MSM_BO_NO_SHARE;\n",
+        "#ifdef FD_WDDM\n"
+        "   if (!(flags & TU_BO_ALLOC_SHAREABLE))\n"
+        "#else\n"
+        "   if (dev->physical_device->has_vm_bind && !(flags & TU_BO_ALLOC_SHAREABLE))\n"
+        "#endif\n"
+        "      msm_flags |= MSM_BO_NO_SHARE;\n",
+        "Turnip: mark private WDDM allocations independently of VM_BIND",
+    )
+    replace_once(
+        root / "src/freedreno/drm/msm/msm_bo.c",
+        "   if (flags & FD_BO_SCANOUT)\n      msm_flags |= MSM_BO_SCANOUT;\n",
+        "   if (flags & FD_BO_SCANOUT)\n      msm_flags |= MSM_BO_SCANOUT;\n"
+        "#ifdef FD_WDDM\n"
+        "   if (!(flags & (FD_BO_SHARED | FD_BO_SCANOUT)))\n"
+        "      msm_flags |= MSM_BO_NO_SHARE;\n"
+        "#endif\n",
+        "Freedreno: distinguish private WDDM buffers from shared surfaces",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   /* Allocate without wait timeline semaphores */\n",
+        """   /* Include the extra graphics/sparse synchronization slots. */
+   alignas(8) struct drm_msm_syncobj inline_in[8] = {}, inline_out[8] = {};
+   static_assert(sizeof(inline_in) + sizeof(inline_out) < 2048, "syncobj stack budget");
+   const uint64_t nr_in = (uint64_t)wait_count + extra_wait_count;
+   const uint64_t nr_out = (uint64_t)signal_count + extra_signal_count;
+   if (nr_in > UINT32_MAX || nr_out > UINT32_MAX ||
+       nr_in > SIZE_MAX / sizeof(*in_syncobjs) ||
+       nr_out > SIZE_MAX / sizeof(*out_syncobjs))
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+""",
+        "Turnip msm_queue_submit: bounded inline syncobjs and checked allocation sizes",
+    )
+    for side, count in (("in", "wait"), ("out", "signal")):
+        replace_once(
+            tu_msm_cc,
+            f"""   {side}_syncobjs = static_cast<struct drm_msm_syncobj *>(vk_zalloc(
+      &queue->device->vk.alloc,
+      ({count}_count + extra_{count}_count) * sizeof(*{side}_syncobjs), 8,
+      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+""",
+            f"""   {side}_syncobjs = nr_{side} <= ARRAY_SIZE(inline_{side}) ? inline_{side} :
+      static_cast<struct drm_msm_syncobj *>(vk_zalloc(
+         &queue->device->vk.alloc, (size_t)nr_{side} * sizeof(*{side}_syncobjs), 8,
+         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+""",
+            f"Turnip msm_queue_submit: inline {side} syncobjs with Vulkan allocator fallback",
+        )
+        replace_once(
+            tu_msm_cc,
+            f"   vk_free(&queue->device->vk.alloc, {side}_syncobjs);\n",
+            f"   if ({side}_syncobjs != inline_{side})\n"
+            f"      vk_free(&queue->device->vk.alloc, {side}_syncobjs);\n",
+            f"Turnip msm_queue_submit: release only heap {side} syncobjs on all exits",
+        )
     replace_once(
         tu_msm_cc,
         "#include \"tu_rmv.h\"\n",
         "#include \"tu_rmv.h\"\n\n"
         "#ifdef FD_WDDM\n"
+        "#include <windows.h>\n"
         "/* Adreno 740 WDDM KMD DRM_MSM_VM_BIND ABI (kmd/src/msm_drm_k.h) */\n"
         "#define WDDM_MSM_VM_BIND_OP_MAP         1u\n"
         "#define WDDM_MSM_VM_BIND_OP_MAP_NULL    2u\n"
@@ -2328,6 +3152,66 @@ def main() -> None:
         "      close(fd);\n"
         "#endif\n",
         "src/freedreno/vulkan/tu_knl_drm_msm.cc: use fd_wddm_close on msm_device_init error path",
+    )
+    replace_once(
+        root / "src/freedreno/vulkan/tu_device.h",
+        "   uint64_t fault_count;\n",
+        """   uint64_t fault_count;
+#ifdef FD_WDDM
+   uint64_t wddm_initial_fault_count;
+   uint64_t wddm_last_clean_ms;
+   bool wddm_cache_status;
+#endif
+""",
+        "Turnip: keep the WDDM status cache local to each device",
+    )
+    replace_once(
+        tu_msm_cc,
+        "   dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;\n",
+        """#ifdef FD_WDDM
+   dev->wddm_initial_fault_count = dev->fault_count;
+   dev->wddm_last_clean_ms = UINT64_MAX;
+   dev->wddm_cache_status = !debug_get_bool_option("TOPAZ_DISABLE_STATUS_CACHE", false);
+#endif
+   dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+""",
+        "Turnip: require a first status query even immediately after initialization",
+    )
+    msm_check = """   uint64_t last_fault_count = device->fault_count;
+   int ret = tu_drm_get_param(device->fd, MSM_PARAM_FAULTS, &device->fault_count);
+   if (ret != 0)
+      return vk_device_set_lost(&device->vk, "error getting GPU fault count: %d", ret);
+
+   if (last_fault_count != device->fault_count)
+      return vk_device_set_lost(&device->vk, "GPU faulted or hung");
+"""
+    replace_once(
+        tu_msm_cc,
+        msm_check,
+        """#ifdef FD_WDDM
+   /* A clean count must still match the device's initialization baseline.
+    * Query into a local so concurrent waiters cannot overwrite each other's
+    * results. Timestamp the start of the query to bound the reuse window.
+    */
+   const uint64_t now = GetTickCount64();
+   const uint64_t last = __atomic_load_n(&device->wddm_last_clean_ms, __ATOMIC_RELAXED);
+   const uint64_t faults = __atomic_load_n(&device->fault_count, __ATOMIC_RELAXED);
+   if (device->wddm_cache_status && last != UINT64_MAX && now - last < 16 &&
+       faults == device->wddm_initial_fault_count)
+      return vk_device_is_lost(&device->vk) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+
+   uint64_t current;
+   int ret = tu_drm_get_param(device->fd, MSM_PARAM_FAULTS, &current);
+   if (ret != 0)
+      return vk_device_set_lost(&device->vk, "error getting GPU fault count: %d", ret);
+   if (current != faults || current != device->wddm_initial_fault_count) {
+      __atomic_store_n(&device->fault_count, current, __ATOMIC_RELAXED);
+      return vk_device_set_lost(&device->vk, "GPU faulted or hung");
+   }
+   __atomic_store_n(&device->wddm_last_clean_ms, now, __ATOMIC_RELAXED);
+#else
+""" + msm_check + "#endif\n",
+        "Turnip: reuse clean WDDM fault checks for less than 16 ms",
     )
     replace_once(
         tu_msm_cc,
@@ -2705,6 +3589,55 @@ def main() -> None:
     tu_dev_cc = root / "src/freedreno/vulkan/tu_device.cc"
     replace_once(
         tu_dev_cc,
+        "         result = tu_add_to_heap(dev, mem->bo);\n"
+        "\n"
+        "         if (result != VK_SUCCESS) {\n"
+        "            tu_bo_finish(dev, mem->bo);\n"
+        "            mem->bo = NULL;\n"
+        "         }\n",
+        "         result = tu_add_to_heap(dev, mem->bo);\n"
+        "         if (result != VK_SUCCESS)\n"
+        "            mem->bo = NULL;\n",
+        "Turnip: tu_add_to_heap already released the rejected lazy BO",
+    )
+    replace_once(
+        tu_dev_cc,
+        "   if (result == VK_SUCCESS && !mem->lazy) {\n"
+        "      result = tu_add_to_heap(device, mem->bo);\n"
+        "      mem->iova = mem->bo->iova;\n",
+        "   if (result == VK_SUCCESS && !mem->lazy) {\n"
+        "      result = tu_add_to_heap(device, mem->bo);\n"
+        "      if (result == VK_SUCCESS)\n"
+        "         mem->iova = mem->bo->iova;\n"
+        "      else\n"
+        "         mem->bo = NULL;\n",
+        "Turnip: avoid reading a BO released on heap rejection (result == VK_SUCCESS && !mem->lazy)",
+    )
+    replace_once(
+        tu_dev_cc,
+        "   if (!mem->lazy) {\n"
+        "      result = tu_add_to_heap(device, mem->bo);\n"
+        "      mem->iova = mem->bo->iova;\n",
+        "   if (!mem->lazy) {\n"
+        "      result = tu_add_to_heap(device, mem->bo);\n"
+        "      if (result == VK_SUCCESS)\n"
+        "         mem->iova = mem->bo->iova;\n"
+        "      else\n"
+        "         mem->bo = NULL;\n",
+        "Turnip: avoid reading a BO released on heap rejection (!mem->lazy)",
+    )
+    replace_once(
+        tu_dev_cc,
+        "   p->maxMemoryAllocationSize = 0xFFFFFFFFull;\n",
+        "#ifdef FD_WDDM\n"
+        "   p->maxMemoryAllocationSize = 0x20000000ULL;\n"
+        "#else\n"
+        "   p->maxMemoryAllocationSize = 0xFFFFFFFFull;\n"
+        "#endif\n",
+        "Turnip: advertise the WDDM per-BO allocation limit",
+    )
+    replace_once(
+        tu_dev_cc,
         "#ifndef VK_USE_PLATFORM_WIN32_KHR\n"
         "   .EXT_headless_surface                = true,\n"
         "#endif\n",
@@ -2879,6 +3812,75 @@ def main() -> None:
         "   return available_ram;\n"
         "}\n",
         "src/freedreno/vulkan/tu_device.cc: align Windows Vulkan heap size with KMD softCap",
+    )
+    replace_once(
+        tu_dev_cc,
+        "   return vk_physical_device_heap_budget_from_system(&physical_device->vk,\n"
+        "                                                     percent, heap_size,\n"
+        "                                                     heap_used);\n"
+        "}\n",
+        "   uint64_t budget = vk_physical_device_heap_budget_from_system(\n"
+        "      &physical_device->vk, percent, heap_size, heap_used);\n"
+        "#ifdef FD_WDDM\n"
+        "   /* Bound VK_EXT_memory_budget by live KMD global non-pageable GPU BO\n"
+        "    * headroom (excluding reclaimable MSM_MADV_DONTNEED cache and reserving\n"
+        "    * KMD's 128 MiB DWM headroom) so multi-process Windows UMA desktops see\n"
+        "    * true system-wide GPU pressure before hitting KMD OOM.\n"
+        "    */\n"
+        "   unsigned long long kmd_bo_bytes = 0, kmd_dn_bytes = 0, kmd_max_bytes = 0;\n"
+        "   if (fd_wddm_get_mem_stats(physical_device->local_fd,\n"
+        "                             &kmd_bo_bytes, &kmd_dn_bytes, &kmd_max_bytes) == 0 &&\n"
+        "       kmd_max_bytes > 0) {\n"
+        "      uint64_t reserve = 128ULL * 1024ULL * 1024ULL;\n"
+        "      if (reserve > kmd_max_bytes / 4ULL)\n"
+        "         reserve = kmd_max_bytes / 4ULL;\n"
+        "      uint64_t soft_cap = (kmd_max_bytes > reserve) ? (kmd_max_bytes - reserve) : 0ULL;\n"
+        "      uint64_t active_bo = (kmd_bo_bytes > kmd_dn_bytes)\n"
+        "         ? (kmd_bo_bytes - kmd_dn_bytes) : 0ULL;\n"
+        "      uint64_t kmd_avail = (soft_cap > active_bo) ? (soft_cap - active_bo) : 0ULL;\n"
+        "      uint64_t kmd_budget = heap_used + (uint64_t)((double)kmd_avail * (double)percent);\n"
+        "      kmd_budget = MIN2(heap_size, ROUND_DOWN_TO(kmd_budget, 1ULL << 20));\n"
+        "      budget = MAX2(1ULL, MIN2(budget, kmd_budget));\n"
+        "   }\n"
+        "#endif\n"
+        "   return budget;\n"
+        "}\n",
+        "src/freedreno/vulkan/tu_device.cc: bound VK_EXT_memory_budget by live KMD global BO headroom on FD_WDDM",
+    )
+    bo_cache_c = root / "src/freedreno/drm/freedreno_bo_cache.c"
+    replace_once(
+        bo_cache_c,
+        "#include \"freedreno_drmif.h\"\n"
+        "#include \"freedreno_drm_perfetto.h\"\n"
+        "#include \"freedreno_priv.h\"\n",
+        "#include \"freedreno_drmif.h\"\n"
+        "#include \"freedreno_drm_perfetto.h\"\n"
+        "#include \"freedreno_priv.h\"\n"
+        "#ifdef FD_WDDM\n"
+        "#include \"util/os_mman.h\"\n"
+        "#endif\n",
+        "src/freedreno/drm/freedreno_bo_cache.c: include util/os_mman.h on FD_WDDM",
+    )
+    replace_once(
+        bo_cache_c,
+        "   if (bucket) {\n"
+        "      struct timespec time;\n\n"
+        "      bo->funcs->madvise(bo, false);\n",
+        "   if (bucket) {\n"
+        "      struct timespec time;\n\n"
+        "#ifdef FD_WDDM\n"
+        "      /* KMD MsmShrinkPurge skips BOs with active UserMode CPU mappings for\n"
+        "       * Windows VAD safety. Unmap before marking MSM_MADV_DONTNEED so KMD\n"
+        "       * can purge cached BOs under pressure like Linux drm_vma_node_unmap().\n"
+        "       * On cache hit, __fd_bo_map() lazily re-maps bo->map on demand.\n"
+        "       */\n"
+        "      if (bo->map) {\n"
+        "         os_munmap(bo->map, bo->size);\n"
+        "         bo->map = NULL;\n"
+        "      }\n"
+        "#endif\n"
+        "      bo->funcs->madvise(bo, false);\n",
+        "src/freedreno/drm/freedreno_bo_cache.c: unmap bo->map before MSM_MADV_DONTNEED so KMD MsmShrinker can purge cached BOs",
     )
     replace_once(
         tu_dev_cc,
@@ -3218,6 +4220,21 @@ def main() -> None:
     tu_img_cc = root / "src/freedreno/vulkan/tu_image.cc"
     replace_once(
         tu_img_cc,
+        "   TU_RMV(image_create, device, image);\n",
+        r"""#ifdef FD_WDDM
+   if (vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) &&
+       fd_wddm_trace_begin()) {
+      fprintf(stderr, "Turnip WSI image %ux%u tile=%u ubwc=%u\n",
+              pCreateInfo->extent.width, pCreateInfo->extent.height,
+              (unsigned)image->layout[0].tile_mode, (unsigned)image->layout[0].ubwc);
+   }
+#endif
+   TU_RMV(image_create, device, image);
+""",
+        "Turnip: report the selected WSI layout including linear probes",
+    )
+    replace_once(
+        tu_img_cc,
         "   case VK_IMAGE_VIEW_TYPE_3D:\n"
         "      args.type = FDL_VIEW_TYPE_3D;\n"
         "      break;\n",
@@ -3467,6 +4484,28 @@ def main() -> None:
     tu_cmd_cc = root / "src/freedreno/vulkan/tu_cmd_buffer.cc"
     replace_once(
         tu_cmd_cc,
+        """   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
+      tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+   else
+      tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+""",
+        """   const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
+#ifdef FD_WDDM
+   int64_t start = fd_wddm_trace_begin();
+#endif
+   if (sysmem)
+      tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+   else
+      tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+#ifdef FD_WDDM
+   if (start)
+      fd_wddm_trace_end(sysmem ? FD_WDDM_SYSMEM : FD_WDDM_GMEM, start);
+#endif
+""",
+        "Turnip: count render path selections and CPU command emission time",
+    )
+    replace_once(
+        tu_cmd_cc,
         "      if (iview && !(iview->image->vk.create_flags &\n"
         "                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&\n"
         "          !iview->image->mem->bo &&\n",
@@ -3484,6 +4523,24 @@ def main() -> None:
     #     - Windows DLL build-timestamp BLAKE3 disk shader cache (\Adreno740\shader_cache\opengl)
     # =========================================================================
     zink_screen_c = root / "src/gallium/drivers/zink/zink_screen.c"
+    replace_once(
+        zink_screen_c,
+        "   } else {\n"
+        "      mesa_loge(\"ZINK: vkGetPipelineCacheData failed (%s)\", vk_Result_to_str(result));\n",
+        "   } else {\n"
+        "      free(pipeline_data);\n"
+        "      mesa_loge(\"ZINK: vkGetPipelineCacheData failed (%s)\", vk_Result_to_str(result));\n",
+        "Zink: release failed pipeline cache serialization",
+    )
+    replace_once(
+        zink_screen_c,
+        "   caps->max_mem_alloc_size = screen->clamp_video_mem;\n",
+        "   caps->max_mem_alloc_size = screen->clamp_video_mem;\n"
+        "   if (screen->info.props11.maxMemoryAllocationSize)\n"
+        "      caps->max_mem_alloc_size = MIN2(caps->max_mem_alloc_size,\n"
+        "                                       screen->info.props11.maxMemoryAllocationSize);\n",
+        "Zink: respect the Vulkan allocation limit",
+    )
     replace_once(
         zink_screen_c,
         "#if DETECT_OS_WINDOWS\n"
@@ -3638,11 +4695,16 @@ def main() -> None:
         "   zink_delete_vertex_elements_state(&ctx.base, elems);\n",
         "   struct zink_context *ctx = CALLOC_STRUCT(zink_context);\n"
         "   if (!ctx) {\n"
-        "      FREE(zstate);\n"
+        "      zink_vertex_state_destroy(pscreen, &zstate->b);\n"
         "      return NULL;\n"
         "   }\n"
         "   ctx->base.screen = pscreen;\n"
         "   struct zink_vertex_elements_state *elems = zink_create_vertex_elements_state(&ctx->base, num_elements, elements);\n"
+        "   if (!elems) {\n"
+        "      FREE(ctx);\n"
+        "      zink_vertex_state_destroy(pscreen, &zstate->b);\n"
+        "      return NULL;\n"
+        "   }\n"
         "   zstate->velems = *elems;\n"
         "   zink_delete_vertex_elements_state(&ctx->base, elems);\n"
         "   FREE(ctx);\n",
@@ -4011,8 +5073,8 @@ def main() -> None:
         "            VALUE \"CompanyName\",      \"SharkyWoA / Mesa\\0\"\n"
         "            VALUE \"FileDescription\",  \"Adreno 740 OpenGL 4.6 Zink ICD (Mesa 27.0)\\0\"\n"
         "            VALUE \"FileVersion\",      \"27.0.0.0\\0\"\n"
-        "            VALUE \"InternalName\",     \"adreno740_ogl.dll\\0\"\n"
-        "            VALUE \"OriginalFilename\", \"adreno740_ogl.dll\\0\"\n"
+        f'            VALUE "InternalName",     "{args.zink_name}.dll\\0"\n'
+        f'            VALUE "OriginalFilename", "{args.zink_name}.dll\\0"\n'
         "            VALUE \"ProductName\",      \"Mesa 27.0 Zink OpenGL ICD\\0\"\n"
         "            VALUE \"ProductVersion\",   \"27.0.0.0\\0\"\n"
         "        END\n"
@@ -4088,20 +5150,559 @@ def main() -> None:
     else:
         print("[already] src/freedreno/vulkan/vulkan_freedreno.rc")
 
+    # 13. Track G Zink OpenGL + Turnip WDDM correctness & pacing fixes (G01/G12/G17/GPL):
+    # - G12: Do not advertise VK_EXT_map_memory_placed on FD_WDDM (WDDM mmap ignores requested VA).
     replace_once(
-        tu_meson,
-        "  libtu_files += files('../drm/wddm/fd_wddm.c')\n",
-        "  libtu_files += files('../drm/wddm/fd_wddm.c')\n"
-        "  _tu_windres = find_program('aarch64-w64-mingw32-windres', 'i686-w64-mingw32-windres', 'llvm-windres', 'windres', required : false)\n"
-        "  if _tu_windres.found()\n"
-        "    libtu_files += custom_target(\n"
-        "      'vulkan_freedreno.res',\n"
-        "      input : 'vulkan_freedreno.rc',\n"
-        "      output : 'vulkan_freedreno.res',\n"
-        "      command : [_tu_windres, '-O', 'res', '-i', '@INPUT@', '-o', '@OUTPUT@'],\n"
-        "    )\n"
-        "  endif\n",
-        "src/freedreno/vulkan/meson.build: embed Win32 VS_VERSION_INFO into vulkan_freedreno.dll",
+        tu_dev_cc,
+        "      .EXT_map_memory_placed = true,\n",
+        "#ifndef FD_WDDM\n"
+        "      .EXT_map_memory_placed = true,\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: disable unimplemented VK_EXT_map_memory_placed on FD_WDDM (G12)",
+    )
+    replace_once(
+        tu_dev_cc,
+        "   /* VK_EXT_map_memory_placed */\n"
+        "   features->memoryMapPlaced = true;\n"
+        "   features->memoryMapRangePlaced = false;\n"
+        "   features->memoryUnmapReserve = true;\n",
+        "   /* VK_EXT_map_memory_placed */\n"
+        "#ifndef FD_WDDM\n"
+        "   features->memoryMapPlaced = true;\n"
+        "   features->memoryMapRangePlaced = false;\n"
+        "   features->memoryUnmapReserve = true;\n"
+        "#else\n"
+        "   features->memoryMapPlaced = false;\n"
+        "   features->memoryMapRangePlaced = false;\n"
+        "   features->memoryUnmapReserve = false;\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_device.cc: disable memoryMapPlaced/memoryUnmapReserve features on FD_WDDM (G12)",
+    )
+
+    # - G17: Respect live VK_EXT_memory_budget heapBudget in Zink zink_query_memory_info().
+    replace_once(
+        zink_screen_c,
+        "      for (unsigned i = 0; i < mem.memoryProperties.memoryHeapCount; i++) {\n"
+        "         if (mem.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && !screen->is_cpu) {\n"
+        "            /* VRAM */\n"
+        "            info->total_device_memory += mem.memoryProperties.memoryHeaps[i].size / 1024;\n"
+        "            info->avail_device_memory += (mem.memoryProperties.memoryHeaps[i].size - budget.heapUsage[i]) / 1024;\n"
+        "         } else {\n"
+        "            /* GART */\n"
+        "            info->total_staging_memory += mem.memoryProperties.memoryHeaps[i].size / 1024;\n"
+        "            info->avail_staging_memory += (mem.memoryProperties.memoryHeaps[i].size - budget.heapUsage[i]) / 1024;\n"
+        "         }\n"
+        "      }\n",
+        "      for (unsigned i = 0; i < mem.memoryProperties.memoryHeapCount; i++) {\n"
+        "         uint64_t heap_size = mem.memoryProperties.memoryHeaps[i].size;\n"
+        "         uint64_t limit = MIN2(heap_size, budget.heapBudget[i]);\n"
+        "         uint64_t avail = limit > budget.heapUsage[i] ? (limit - budget.heapUsage[i]) : 0;\n"
+        "         if (mem.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && !screen->is_cpu) {\n"
+        "            /* VRAM */\n"
+        "            info->total_device_memory += heap_size / 1024;\n"
+        "            info->avail_device_memory += avail / 1024;\n"
+        "         } else {\n"
+        "            /* GART */\n"
+        "            info->total_staging_memory += heap_size / 1024;\n"
+        "            info->avail_staging_memory += avail / 1024;\n"
+        "         }\n"
+        "      }\n",
+        "src/gallium/drivers/zink/zink_screen.c: respect live heapBudget in zink_query_memory_info (G17)",
+    )
+
+    # - Zink GPL safety switch on Turnip Windows (matches DXVK RBBM_HANG_DETECT protection; reversible via A740_ZINK_GPL=1)
+    replace_once(
+        zink_screen_c,
+        "   if (!screen->optimal_keys && zink_debug & ZINK_DEBUG_OPTIMAL_KEYS && !(zink_debug & ZINK_DEBUG_QUIET)) {\n",
+        "#if DETECT_OS_WINDOWS\n"
+        "   if (zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP &&\n"
+        "       !debug_get_bool_option(\"A740_ZINK_GPL\", false))\n"
+        "      screen->info.have_EXT_graphics_pipeline_library = false;\n"
+        "#endif\n"
+        "   if (!screen->optimal_keys && zink_debug & ZINK_DEBUG_OPTIMAL_KEYS && !(zink_debug & ZINK_DEBUG_QUIET)) {\n",
+        "src/gallium/drivers/zink/zink_screen.c: gate Turnip GPL off by default in Windows Zink (A740_ZINK_GPL=1 override)",
+    )
+
+    # Keep partial swapchains private and unwind every failed creation path.
+    zink_kopper_c = root / "src/gallium/drivers/zink/zink_kopper.c"
+    replace_once(
+        zink_kopper_c,
+        "       free(cswap);\n"
+        "       *result = error;\n",
+        "       util_queue_fence_destroy(&cswap->present_fence);\n"
+        "       simple_mtx_destroy(&cswap->lock);\n"
+        "       free(cswap);\n"
+        "       *result = error;\n",
+        "Kopper: unwind synchronization objects if vkCreateSwapchainKHR fails",
+    )
+    replace_once(
+        zink_kopper_c,
+        "         if (error != VK_SUCCESS)\n"
+        "            return error;\n"
+        "         res->obj->new_dt = false;\n",
+        "         if (error != VK_SUCCESS) {\n"
+        "            if (acquire)\n"
+        "               VKSCR(DestroySemaphore)(screen->dev, acquire, NULL);\n"
+        "            return error;\n"
+        "         }\n"
+        "         res->obj->new_dt = false;\n",
+        "Kopper: destroy pending acquire semaphore on recreation failure",
+    )
+    replace_once(
+        zink_kopper_c,
+        "//moar cleanup\n"
+        "out:\n"
+        "   FREE(cdt);\n",
+        "out:\n"
+        "   destroy_swapchain(screen, cdt->swapchain);\n"
+        "   if (cdt->surface)\n"
+        "      VKSCR(DestroySurfaceKHR)(screen->instance, cdt->surface, NULL);\n"
+        "   FREE(cdt);\n",
+        "Kopper: release the surface on display target creation failure",
+    )
+    replace_once(
+        zink_kopper_c,
+        "   cdt->swapchain_serial++;\n"
+        "\n"
+        "   return kopper_GetSwapchainImages(screen, cdt->swapchain);\n",
+        "   cdt->swapchain_serial++;\n"
+        "\n"
+        "   return VK_SUCCESS;\n",
+        "Kopper: publish only a complete swapchain",
+    )
+    replace_once(
+        zink_kopper_c,
+        "   if (!cswap)\n"
+        "      return error;\n"
+        "   prune_old_swapchains(screen, cdt, false);\n",
+        "   if (!cswap)\n"
+        "      return error;\n"
+        "   error = kopper_GetSwapchainImages(screen, cswap);\n"
+        "   if (error != VK_SUCCESS) {\n"
+        "      /* No image surface caches were initialized. The old chain is retired. */\n"
+        "      cswap->num_images = 0;\n"
+        "      destroy_swapchain(screen, cswap);\n"
+        "      if (cdt->swapchain)\n"
+        "         cdt->is_kill = true;\n"
+        "      return error;\n"
+        "   }\n"
+        "   prune_old_swapchains(screen, cdt, false);\n",
+        "Kopper: initialize images before publishing a replacement swapchain",
+    )
+
+    # - G01: Real WGL -> Kopper swap interval for 120Hz/144Hz Zink OpenGL (eliminates broken 1.75x Sleep throttle)
+    replace_once(
+        zink_kopper_c,
+        "#if DETECT_OS_WINDOWS\n"
+        "    // not hooked up yet so let's not sabotage benchmarks\n"
+        "    cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;\n"
+        "#else\n"
+        "   assert(interval >= 0); /* TODO: VK_PRESENT_MODE_FIFO_RELAXED_KHR */\n"
+        "   if (interval == 0) {\n"
+        "      /* Many wayland EGL applications will set SwapInterval 0, and then\n"
+        "       * use frame callbacks to do their own pacing. These applications\n"
+        "       * don't want tearing artifacts.\n"
+        "       *\n"
+        "       * In Vulkan we enable tearing updates with the wayland tearing\n"
+        "       * control protocol when in IMMEDIATE mode.\n"
+        "       *\n"
+        "       * Let's use MAILBOX on wayland to prevent breaking these applications.\n"
+        "       */\n"
+        "      if (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_IMMEDIATE_KHR) &&\n"
+        "          cdt->type != KOPPER_WAYLAND)\n"
+        "         cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;\n"
+        "      else\n"
+        "         cdt->present_mode = VK_PRESENT_MODE_MAILBOX_KHR;\n"
+        "   } else if (interval > 0) {\n"
+        "      cdt->present_mode = VK_PRESENT_MODE_FIFO_KHR;\n"
+        "   }\n"
+        "   assert(cdt->present_modes & BITFIELD_BIT(cdt->present_mode));\n"
+        "#endif\n",
+        "   assert(interval >= 0); /* TODO: VK_PRESENT_MODE_FIFO_RELAXED_KHR */\n"
+        "   if (interval == 0) {\n"
+        "      if (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_IMMEDIATE_KHR) &&\n"
+        "          cdt->type != KOPPER_WAYLAND)\n"
+        "         cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;\n"
+        "      else if (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_MAILBOX_KHR))\n"
+        "         cdt->present_mode = VK_PRESENT_MODE_MAILBOX_KHR;\n"
+        "      else\n"
+        "         cdt->present_mode = VK_PRESENT_MODE_FIFO_KHR;\n"
+        "   } else if (interval > 0) {\n"
+        "      cdt->present_mode = VK_PRESENT_MODE_FIFO_KHR;\n"
+        "   }\n"
+        "   if (!(cdt->present_modes & BITFIELD_BIT(cdt->present_mode)))\n"
+        "      cdt->present_mode = VK_PRESENT_MODE_FIFO_KHR;\n",
+        "src/gallium/drivers/zink/zink_kopper.c: honor WGL swap interval on Windows (IMMEDIATE vs FIFO) (G01)",
+    )
+    replace_once(
+        root / "src/gallium/drivers/zink/zink_kopper.h",
+        "void\nzink_kopper_set_swap_interval(",
+        """bool
+zink_kopper_try_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval);
+void
+zink_kopper_set_swap_interval(""",
+        "Zink: expose whether Kopper applied the requested interval",
+    )
+    replace_once(
+        zink_kopper_c,
+        """void
+zink_kopper_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval)
+{
+   struct zink_resource *res = zink_resource(pres);
+   struct zink_screen *screen = zink_screen(pctx->screen);
+   assert(res->obj->dt);
+   struct kopper_displaytarget *cdt = res->obj->dt;
+   VkPresentModeKHR old_present_mode = cdt->present_mode;
+
+   zink_tc_context_unwrap(pctx);
+   zink_kopper_sync_idx(res);
+
+   zink_kopper_set_present_mode_for_interval(cdt, interval);
+
+   if (old_present_mode == cdt->present_mode)
+      return;
+   if (res->obj->dt_idx == UINT32_MAX) {
+      /* only update swapchain when there is no current acquire to avoid flickering,
+       * otherwise the update is deferred to the next present
+       */
+      VkResult ret = update_swapchain(screen, cdt, cdt->swapchain->scci.imageExtent.width, cdt->swapchain->scci.imageExtent.height);
+      if (ret != VK_SUCCESS) {
+         cdt->present_mode = old_present_mode;
+         mesa_loge("zink: failed to set swap interval!");
+      }
+   }
+}
+""",
+        """bool
+zink_kopper_try_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval)
+{
+   if (!pctx || !pres)
+      return false;
+   struct zink_resource *res = zink_resource(pres);
+   struct zink_screen *screen = zink_screen(pctx->screen);
+   if (!res || !res->obj || !res->obj->dt)
+      return false;
+   struct kopper_displaytarget *cdt = res->obj->dt;
+   VkPresentModeKHR old_present_mode = cdt->present_mode;
+
+   zink_tc_context_unwrap(pctx);
+   zink_kopper_sync_idx(res);
+
+   zink_kopper_set_present_mode_for_interval(cdt, interval);
+
+   if (old_present_mode != cdt->present_mode &&
+       res->obj->dt_idx == UINT32_MAX && cdt->swapchain) {
+      /* only update swapchain when there is no current acquire to avoid flickering,
+       * otherwise the update is deferred to the next present
+       */
+      VkResult ret = update_swapchain(screen, cdt, cdt->swapchain->scci.imageExtent.width, cdt->swapchain->scci.imageExtent.height);
+      if (ret != VK_SUCCESS) {
+         cdt->present_mode = old_present_mode;
+         mesa_loge("zink: failed to set swap interval!");
+         return false;
+      }
+   }
+   /* A deferred mode change must reach the swapchain before WGL caches it. */
+   return !cdt->is_kill && cdt->swapchain &&
+          cdt->swapchain->scci.presentMode == cdt->present_mode;
+}
+
+void
+zink_kopper_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval)
+{
+   zink_kopper_try_set_swap_interval(pctx, pres, interval);
+}
+""",
+        "Zink: preserve the void setter and report missing, deferred or failed updates to WGL",
+    )
+
+    stw_st_c = root / "src/gallium/frontends/wgl/stw_st.c"
+    replace_once(
+        stw_st_c,
+        "static void\n"
+        "stw_st_fill_private_loader_data(struct stw_st_framebuffer *stwfb, struct kopper_loader_info *out)\n"
+        "{\n"
+        "   VkWin32SurfaceCreateInfoKHR *win32 = (VkWin32SurfaceCreateInfoKHR *)&out->bos;\n"
+        "   win32->sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;\n"
+        "   win32->pNext = NULL;\n"
+        "   win32->flags = 0;\n"
+        "   win32->hinstance = GetModuleHandle(NULL);\n"
+        "   win32->hwnd = stwfb->fb->hWnd;\n"
+        "   out->has_alpha = true;\n"
+        "}\n",
+        "static void\n"
+        "stw_st_fill_private_loader_data(struct stw_st_framebuffer *stwfb, struct kopper_loader_info *out)\n"
+        "{\n"
+        "   memset(out, 0, sizeof(*out));\n"
+        "   VkWin32SurfaceCreateInfoKHR *win32 = (VkWin32SurfaceCreateInfoKHR *)&out->bos;\n"
+        "   win32->sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;\n"
+        "   win32->pNext = NULL;\n"
+        "   win32->flags = 0;\n"
+        "   win32->hinstance = GetModuleHandle(NULL);\n"
+        "   win32->hwnd = stwfb->fb->hWnd;\n"
+        "   out->has_alpha = true;\n"
+        "   int interval = stwfb->fb->swap_interval >= 0 ? stwfb->fb->swap_interval : (stw_dev ? stw_dev->swap_interval : 1);\n"
+        "   out->initial_swap_interval = interval > 0 ? 1 : 0;\n"
+        "}\n",
+        "src/gallium/frontends/wgl/stw_st.c: zero-init kopper_loader_info and pass initial_swap_interval (G01)",
+    )
+
+    replace_once(
+        stw_st_c,
+        "   if (stwfb->texture_width != width || stwfb->texture_height != height) {\n",
+        "   if (stwfb->texture_width != width || stwfb->texture_height != height) {\n"
+        "      stwfb->fb->kopper_interval_applied = false;\n",
+        "WGL: invalidate the interval when resize discards color attachments",
+    )
+    replace_once(
+        stw_st_c,
+        "               stw_st_fill_private_loader_data(stwfb, &loader_info);\n",
+        """               /* A fresh display target starts a new interval generation.
+                * Front/back aliases and ordinary swap stamp bumps do not.
+                */
+               stwfb->fb->kopper_interval_applied = false;
+               stw_st_fill_private_loader_data(stwfb, &loader_info);
+""",
+        "WGL: invalidate cached interval on Kopper drawable creation",
+    )
+    replace_once(
+        root / "src/gallium/frontends/wgl/stw_device.c",
+        """      /* clamp the value, just in case we get garbage */
+      return CLAMP(devModes.dmDisplayFrequency, 30, 120);
+""",
+        """      /* Windows reports 0 or 1 for the hardware default. */
+      DWORD hz = devModes.dmDisplayFrequency;
+      return hz > 1 && hz <= INT32_MAX ? (int)hz : 60;
+""",
+        "WGL: preserve actual display frequency including 144 Hz",
+    )
+    replace_once(
+        root / "src/gallium/frontends/wgl/stw_framebuffer.h",
+        "   int64_t prev_swap_time;\n",
+        """   bool kopper_interval_applied;
+   int64_t swap_deadline_ns;
+   int64_t swap_period_ns;
+   HANDLE swap_timer;
+""",
+        "WGL: per-framebuffer pacing and Kopper interval state",
+    )
+    stw_fb_c = root / "src/gallium/frontends/wgl/stw_framebuffer.c"
+    replace_once(
+        stw_fb_c,
+        "   stw_st_destroy_framebuffer_locked(fb->drawable);\n",
+        """   if (fb->swap_timer && fb->swap_timer != INVALID_HANDLE_VALUE)
+      CloseHandle(fb->swap_timer);
+   stw_st_destroy_framebuffer_locked(fb->drawable);
+""",
+        "WGL: release the software pacing timer with its framebuffer",
+    )
+    replace_once(
+        stw_fb_c,
+        """/**
+ * This is called just before issuing the buffer swap/present.
+ * We query the current time and determine if we should sleep before
+ * issuing the swap/present.
+ * This is a bit of a hack and is certainly not very accurate but it
+ * basically works.
+ * This is for the WGL_ARB_swap_interval extension.
+ */
+static void
+wait_swap_interval(struct stw_framebuffer *fb, int interval)
+{
+   /* Note: all time variables here are in units of microseconds */
+   int64_t cur_time = os_time_get_nano() / 1000;
+
+   if (fb->prev_swap_time != 0) {
+      /* Compute time since previous swap */
+      int64_t delta = cur_time - fb->prev_swap_time;
+      int64_t min_swap_period =
+         1.0e6 / stw_dev->refresh_rate * interval;
+
+      /* If time since last swap is less than wait period, wait.
+       * Note that it's possible for the delta to be negative because of
+       * rollover.  See https://bugs.freedesktop.org/show_bug.cgi?id=102241
+       */
+      if ((delta >= 0) && (delta < min_swap_period)) {
+         float fudge = 1.75f;  /* emperical fudge factor */
+         int64_t wait = (min_swap_period - delta) * fudge;
+         os_time_sleep(wait);
+      }
+   }
+
+   fb->prev_swap_time = cur_time;
+}
+""",
+        """#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* Software pacing only. Keep the phase across short scheduling delays,
+ * but start a fresh period after a missed frame or an interval change.
+ */
+static void
+wait_swap_interval(struct stw_framebuffer *fb, int interval)
+{
+   const int hz = stw_dev->refresh_rate;
+   const int64_t period = (INT64_C(1000000000) * interval + hz / 2) / hz;
+   int64_t now = os_time_get_nano();
+   int64_t deadline = fb->swap_deadline_ns;
+   if (fb->swap_period_ns != period || deadline - now > period)
+      deadline = now;
+
+   if (deadline > now) {
+      /* Sleep() alone can round a 144 Hz frame up to a full system tick. */
+      if (!fb->swap_timer) {
+         fb->swap_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                TIMER_MODIFY_STATE | SYNCHRONIZE);
+         if (!fb->swap_timer)
+            fb->swap_timer = INVALID_HANDLE_VALUE;
+      }
+      now = os_time_get_nano();
+      if (deadline > now) {
+         LARGE_INTEGER due;
+         due.QuadPart = -((deadline - now + 99) / 100);
+         if (fb->swap_timer == INVALID_HANDLE_VALUE ||
+             !SetWaitableTimer(fb->swap_timer, &due, 0, NULL, NULL, FALSE) ||
+             WaitForSingleObject(fb->swap_timer, INFINITE) != WAIT_OBJECT_0)
+            os_time_nanosleep_until(deadline);
+         now = os_time_get_nano();
+      }
+   }
+   fb->swap_period_ns = period;
+   fb->swap_deadline_ns = (now - deadline >= period ? now : deadline) + period;
+}
+""",
+        "WGL: pace software swaps against monotonic nanosecond deadlines",
+    )
+    replace_once(
+        stw_fb_c,
+        """   if (interval != 0 && !fb->winsys_framebuffer) {
+      wait_swap_interval(fb, interval);
+   }
+""",
+        """   if (interval > 0 && !fb->winsys_framebuffer && !stw_dev->zink) {
+      wait_swap_interval(fb, interval);
+   } else {
+      fb->swap_period_ns = 0;
+   }
+""",
+        "WGL: bypass software pacing for interval zero, winsys presentation and Zink",
+    )
+
+    stw_si_c = root / "src/gallium/frontends/wgl/stw_ext_swapinterval.c"
+    replace_once(
+        stw_si_c,
+        "#include <windows.h>\n"
+        "\n"
+        "#define WGL_WGLEXT_PROTOTYPES\n"
+        "\n"
+        "#include <GL/gl.h>\n"
+        "#include <GL/wglext.h>\n"
+        "#include \"util/u_debug.h\"\n"
+        "#include \"stw_device.h\"\n"
+        "\n"
+        "\n"
+        "/**\n"
+        " * Note that our implementation of swap intervals is a bit of a hack.\n"
+        " * We implement it based on querying the time and Sleep()'ing.  We don't\n"
+        " * sync to the vblank.\n"
+        " */\n"
+        "WINGDIAPI BOOL APIENTRY\n"
+        "wglSwapIntervalEXT(int interval)\n"
+        "{\n"
+        "   if (interval < 0) {\n"
+        "      SetLastError(ERROR_INVALID_DATA);\n"
+        "      return false;\n"
+        "   }\n"
+        "   if (stw_dev && !os_get_option(\"WGL_SWAP_INTERVAL\")) {\n"
+        "      stw_dev->swap_interval = interval;\n"
+        "   }\n"
+        "   return true;\n"
+        "}\n"
+        "\n"
+        "\n"
+        "WINGDIAPI int APIENTRY\n"
+        "wglGetSwapIntervalEXT(void)\n"
+        "{\n"
+        "   return stw_dev ? stw_dev->swap_interval : 0;\n"
+        "}\n",
+        "#include \"state_tracker/st_context.h\"\n"
+        "#include \"main/glthread.h\"\n"
+        "\n"
+        "#include <windows.h>\n"
+        "\n"
+        "#define WGL_WGLEXT_PROTOTYPES\n"
+        "\n"
+        "#include <GL/gl.h>\n"
+        "#include <GL/wglext.h>\n"
+        "#include \"util/u_debug.h\"\n"
+        "#include \"stw_device.h\"\n"
+        "#include \"stw_context.h\"\n"
+        "#include \"stw_framebuffer.h\"\n"
+        "#include \"stw_st.h\"\n"
+        "#ifdef GALLIUM_ZINK\n"
+        "extern bool zink_kopper_try_set_swap_interval(struct pipe_context *pctx, struct pipe_resource *pres, int interval);\n"
+        "#endif\n"
+        "\n"
+        "WINGDIAPI BOOL APIENTRY\n"
+        "wglSwapIntervalEXT(int interval)\n"
+        "{\n"
+        "   struct stw_context *ctx = stw_dev ? stw_current_context() : NULL;\n"
+        "   if (!ctx || !ctx->current_framebuffer) {\n"
+        "      SetLastError(ERROR_DC_NOT_FOUND);\n"
+        "      return FALSE;\n"
+        "   }\n"
+        "   if (interval < 0) {\n"
+        "      SetLastError(ERROR_INVALID_DATA);\n"
+        "      return false;\n"
+        "   }\n"
+        "   if (!os_get_option(\"WGL_SWAP_INTERVAL\")) {\n"
+        "      int eff = (stw_dev->zink && interval > 1) ? 1 : interval;\n"
+        "      struct stw_framebuffer *fb = ctx->current_framebuffer;\n"
+        """#ifdef GALLIUM_ZINK
+      if (stw_dev->zink) {
+         stw_framebuffer_lock(fb);
+         if (fb->swap_interval == eff && fb->kopper_interval_applied &&
+             fb->drawable && !fb->must_resize) {
+            stw_framebuffer_unlock(fb);
+            return TRUE;
+         }
+         fb->swap_interval = eff;
+         fb->kopper_interval_applied = false;
+         stw_framebuffer_unlock(fb);
+
+         if (fb->drawable && ctx->st && ctx->st->pipe) {
+            /* The GL worker may itself need the framebuffer lock. */
+            _mesa_glthread_finish(ctx->st->ctx);
+            stw_framebuffer_lock(fb);
+            struct pipe_resource *ptex =
+               stw_get_framebuffer_resource(fb->drawable, ST_ATTACHMENT_BACK_LEFT);
+            if (!ptex)
+               ptex = stw_get_framebuffer_resource(fb->drawable, ST_ATTACHMENT_FRONT_LEFT);
+            if (ptex && fb->swap_interval == eff)
+               fb->kopper_interval_applied =
+                  zink_kopper_try_set_swap_interval(ctx->st->pipe, ptex, eff);
+            stw_framebuffer_unlock(fb);
+         }
+         return TRUE;
+      }
+#endif
+      fb->swap_interval = eff;
+"""
+        "   }\n"
+        "   return true;\n"
+        "}\n"
+        "\n"
+        "\n"
+        "WINGDIAPI int APIENTRY\n"
+        "wglGetSwapIntervalEXT(void)\n"
+        "{\n"
+        "   struct stw_context *ctx = stw_current_context();\n"
+        "   if (ctx && ctx->current_framebuffer && ctx->current_framebuffer->swap_interval >= 0)\n"
+        "      return ctx->current_framebuffer->swap_interval;\n"
+        "   return stw_dev ? stw_dev->swap_interval : 0;\n"
+        "}\n",
+        "src/gallium/frontends/wgl/stw_ext_swapinterval.c: wire wglSwapIntervalEXT directly to Kopper swapchain (G01)",
     )
 
     print(

@@ -31,6 +31,36 @@
 #define TOPAZGPU_NR_MMAP        0x1001          /* struct topazgpu_mmap: map a BO into the caller */
 #define TOPAZGPU_NR_MUNMAP      0x1002          /* struct topazgpu_mmap */
 #define TOPAZGPU_NR_GEM_BY_IOVA 0x1003          /* struct topazgpu_gem_by_iova */
+#define TOPAZGPU_NR_SCANOUT_HINT      0x1004
+#define TOPAZGPU_NR_WAIT_SCANOUT_IDLE 0x1005
+#define TOPAZGPU_NR_GET_MEM_STATS     0x1006    /* struct topazgpu_mem_stats */
+#define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
+
+#define TOPAZGPU_SCANOUT_RETIRED            0u
+#define TOPAZGPU_SCANOUT_BUSY               1u
+#define TOPAZGPU_SCANOUT_TIMEOUT            2u
+#define TOPAZGPU_SCANOUT_INVALID_ALLOC      3u
+#define TOPAZGPU_SCANOUT_DEVICE_LOST        4u
+
+#define TOPAZGPU_SCANOUT_F_POLL_ONLY        0x1u
+
+struct topazgpu_wait_scanout_idle_v2 {
+    unsigned int handle;
+    unsigned int timeout_ms;
+    unsigned int flags;
+    unsigned int result;
+    unsigned int reason;
+    unsigned int reserved;
+    unsigned long long present_serial;
+};
+
+struct topazgpu_mem_stats {
+   unsigned long long bo_bytes;
+   unsigned long long dontneed_bytes;
+   unsigned long long max_bo_bytes;
+   unsigned int bo_count;
+   unsigned int reserved;
+};
 
 struct topazgpu_version {
    int major, minor, patch;
@@ -69,8 +99,12 @@ struct topazgpu_escape {
 #define TOPAZGPU_ALLOC_STAGING  3
 #define TOPAZGPU_ALLOC_GDI      4
 #define TOPAZGPU_ALLOC_SYSMEM   5
+#define TOPAZGPU_ALLOC_VIDMM_BO 6
 #define TOPAZGPU_ALLOC_F_PRIMARY 0x1
 #define TOPAZGPU_ALLOC_F_D3D12   0x2
+#define TOPAZGPU_ALLOC_F_PRESENT 0x4
+#define TOPAZGPU_ALLOC_F_VIDMM_BO 0x8
+#define TOPAZGPU_GEM_F_VIDMM_SHELL 0x40000000u
 
 struct topazgpu_alloc {
    unsigned magic;

@@ -27,6 +27,7 @@
 #endif
 #include <windows.h>
 #include <winternl.h>
+#include <limits.h>
 #include <d3dkmthk.h>
 
 #include "xf86drm.h"
@@ -41,6 +42,224 @@
 #define FD_WDDM_MAX            256
 #define FD_WDDM_HANDLE_MAX     65536u
 #define FD_WDDM_MADVISE_MIN_KB 64u
+#define FD_WDDM_VIDMM_CHUNKS   256u
+#define FD_WDDM_VIDMM_CHUNK_SZ 256u
+#define FD_WDDM_VIDMM_LOCK_BUCKETS 256u
+
+#ifndef DRM_MSM_VM_BIND
+#define DRM_MSM_VM_BIND 0x0D
+#endif
+#define FD_WDDM_VM_BIND_OP_MAP 1u
+
+struct fd_wddm_vm_bind_op_wire {
+   uint32_t op;
+   uint32_t handle;
+   uint64_t obj_offset;
+   uint64_t iova;
+   uint64_t range;
+   uint32_t flags;
+   uint32_t pad;
+};
+
+struct fd_wddm_vm_bind_wire {
+   uint32_t flags;
+   uint32_t nr_ops;
+   uint64_t ops;
+   uint32_t nr_in_syncobjs;
+   uint32_t nr_out_syncobjs;
+   uint64_t in_syncobjs;
+   uint64_t out_syncobjs;
+   uint32_t syncobj_stride;
+   uint32_t pad;
+};
+
+/* Exact Microsoft WDK WDDM 2.0 KMT ABI definitions (64-bit ARM64 & 32-bit WOW64 x86) */
+typedef struct _A740_D3DDDI_ALLOCATIONINFO2 {
+   D3DKMT_HANDLE hAllocation;
+   union {
+      HANDLE      hSection;
+      const VOID *pSystemMem;
+   };
+   VOID         *pPrivateDriverData;
+   UINT          PrivateDriverDataSize;
+   UINT          VidPnSourceId;
+   UINT          Flags;
+   UINT64        GpuVirtualAddress;
+   ULONG_PTR     Priority;
+   ULONG_PTR     Reserved[5];
+} A740_D3DDDI_ALLOCATIONINFO2;
+
+typedef struct _A740_D3DKMT_CREATEALLOCATION {
+   D3DKMT_HANDLE hDevice;
+   D3DKMT_HANDLE hResource;
+   D3DKMT_HANDLE hGlobalShare;
+   const VOID   *pPrivateRuntimeData;
+   UINT          PrivateRuntimeDataSize;
+   const VOID   *pPrivateDriverData;
+   UINT          PrivateDriverDataSize;
+   UINT          NumAllocations;
+   A740_D3DDDI_ALLOCATIONINFO2 *pAllocationInfo2;
+   UINT          Flags;
+   HANDLE        hPrivateRuntimeResourceHandle;
+} A740_D3DKMT_CREATEALLOCATION;
+
+typedef struct _A740_D3DKMT_DESTROYALLOCATION2 {
+   D3DKMT_HANDLE        hDevice;
+   D3DKMT_HANDLE        hResource;
+   const D3DKMT_HANDLE *phAllocationList;
+   UINT                 AllocationCount;
+   UINT                 Flags;
+} A740_D3DKMT_DESTROYALLOCATION2;
+
+typedef struct _A740_D3DKMT_CREATEPAGINGQUEUE {
+   D3DKMT_HANDLE hDevice;
+   UINT          Priority;
+   D3DKMT_HANDLE hPagingQueue;
+   D3DKMT_HANDLE hSyncObject;
+   VOID         *FenceValueCPUVirtualAddress;
+   UINT          PhysicalAdapterIndex;
+} A740_D3DKMT_CREATEPAGINGQUEUE;
+
+typedef struct _A740_D3DDDI_DESTROYPAGINGQUEUE {
+   D3DKMT_HANDLE hPagingQueue;
+} A740_D3DDDI_DESTROYPAGINGQUEUE;
+
+typedef struct _A740_D3DDDI_MAKERESIDENT {
+   D3DKMT_HANDLE        hPagingQueue;
+   UINT                 NumAllocations;
+   const D3DKMT_HANDLE *AllocationList;
+   const UINT          *PriorityList;
+   UINT                 Flags;
+   UINT64               PagingFenceValue;
+   UINT64               NumBytesToTrim;
+} A740_D3DDDI_MAKERESIDENT;
+
+typedef struct _A740_D3DKMT_EVICT {
+   D3DKMT_HANDLE        hDevice;
+   UINT                 NumAllocations;
+   const D3DKMT_HANDLE *AllocationList;
+   UINT                 Flags;
+   UINT64               NumBytesToTrim;
+} A740_D3DKMT_EVICT;
+
+typedef struct _A740_D3DKMT_LOCK2 {
+   D3DKMT_HANDLE hDevice;
+   D3DKMT_HANDLE hAllocation;
+   UINT          Flags;
+   PVOID         pData;
+} A740_D3DKMT_LOCK2;
+
+typedef struct _A740_D3DKMT_UNLOCK2 {
+   D3DKMT_HANDLE hDevice;
+   D3DKMT_HANDLE hAllocation;
+} A740_D3DKMT_UNLOCK2;
+
+typedef struct _A740_D3DDDI_MAPGPUVIRTUALADDRESS {
+   D3DKMT_HANDLE hPagingQueue;
+   UINT64        BaseAddress;
+   UINT64        MinimumAddress;
+   UINT64        MaximumAddress;
+   D3DKMT_HANDLE hAllocation;
+   UINT64        OffsetInPages;
+   UINT64        SizeInPages;
+   UINT64        Protection;
+   UINT64        DriverProtection;
+   UINT          Reserved0;
+   UINT64        Reserved1;
+   UINT64        VirtualAddress;
+   UINT64        PagingFenceValue;
+} A740_D3DDDI_MAPGPUVIRTUALADDRESS;
+
+typedef struct _A740_D3DKMT_FREEGPUVIRTUALADDRESS {
+   D3DKMT_HANDLE hAdapter;
+   UINT64        BaseAddress;
+   UINT64        Size;
+} A740_D3DKMT_FREEGPUVIRTUALADDRESS;
+
+typedef struct _A740_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU {
+   D3DKMT_HANDLE        hDevice;
+   UINT                 ObjectCount;
+   const D3DKMT_HANDLE *ObjectHandleArray;
+   const UINT64        *FenceValueArray;
+   HANDLE               hAsyncEvent;
+   UINT                 Flags;
+} A740_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU;
+
+typedef struct _A740_D3DKMT_TRIMNOTIFICATION {
+   VOID  *Context;
+   UINT   Flags;
+   UINT64 NumBytesToTrim;
+} A740_D3DKMT_TRIMNOTIFICATION;
+
+typedef VOID (APIENTRY *PFNA740_TRIMNOTIFICATIONCALLBACK)(A740_D3DKMT_TRIMNOTIFICATION *);
+
+typedef struct _A740_D3DKMT_REGISTERTRIMNOTIFICATION {
+   LUID                             AdapterLuid;
+   D3DKMT_HANDLE                    hDevice;
+   PFNA740_TRIMNOTIFICATIONCALLBACK Callback;
+   VOID                            *Context;
+   VOID                            *Handle;
+} A740_D3DKMT_REGISTERTRIMNOTIFICATION;
+
+typedef struct _A740_D3DKMT_UNREGISTERTRIMNOTIFICATION {
+   VOID                            *Handle;
+   PFNA740_TRIMNOTIFICATIONCALLBACK Callback;
+} A740_D3DKMT_UNREGISTERTRIMNOTIFICATION;
+
+typedef NTSTATUS (APIENTRY *PFNA740_CREATEALLOCATION2)(A740_D3DKMT_CREATEALLOCATION *);
+typedef NTSTATUS (APIENTRY *PFNA740_DESTROYALLOCATION2)(const A740_D3DKMT_DESTROYALLOCATION2 *);
+typedef NTSTATUS (APIENTRY *PFNA740_CREATEPAGINGQUEUE)(A740_D3DKMT_CREATEPAGINGQUEUE *);
+typedef NTSTATUS (APIENTRY *PFNA740_DESTROYPAGINGQUEUE)(A740_D3DDDI_DESTROYPAGINGQUEUE *);
+typedef NTSTATUS (APIENTRY *PFNA740_MAKERESIDENT)(A740_D3DDDI_MAKERESIDENT *);
+typedef NTSTATUS (APIENTRY *PFNA740_EVICT)(A740_D3DKMT_EVICT *);
+typedef NTSTATUS (APIENTRY *PFNA740_LOCK2)(A740_D3DKMT_LOCK2 *);
+typedef NTSTATUS (APIENTRY *PFNA740_UNLOCK2)(const A740_D3DKMT_UNLOCK2 *);
+typedef NTSTATUS (APIENTRY *PFNA740_MAPGPUVIRTUALADDRESS)(A740_D3DDDI_MAPGPUVIRTUALADDRESS *);
+typedef NTSTATUS (APIENTRY *PFNA740_FREEGPUVIRTUALADDRESS)(const A740_D3DKMT_FREEGPUVIRTUALADDRESS *);
+typedef NTSTATUS (APIENTRY *PFNA740_WAITFORSYNCOBJFROMCPU)(const A740_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *);
+typedef NTSTATUS (APIENTRY *PFNA740_REGISTERTRIMNOTIFICATION)(A740_D3DKMT_REGISTERTRIMNOTIFICATION *);
+typedef NTSTATUS (APIENTRY *PFNA740_UNREGISTERTRIMNOTIFICATION)(A740_D3DKMT_UNREGISTERTRIMNOTIFICATION *);
+
+#if defined(_WIN64)
+_Static_assert(sizeof(A740_D3DDDI_ALLOCATIONINFO2) == 96, "ALLOCATIONINFO2 64-bit size");
+_Static_assert(sizeof(A740_D3DKMT_CREATEALLOCATION) == 72, "CREATEALLOCATION 64-bit size");
+_Static_assert(sizeof(A740_D3DDDI_MAKERESIDENT) == 48, "MAKERESIDENT 64-bit size");
+_Static_assert(sizeof(A740_D3DDDI_MAPGPUVIRTUALADDRESS) == 104, "MAPGPUVA 64-bit size");
+#else
+_Static_assert(sizeof(A740_D3DDDI_ALLOCATIONINFO2) == 56, "ALLOCATIONINFO2 32-bit size");
+_Static_assert(sizeof(A740_D3DKMT_CREATEALLOCATION) == 44, "CREATEALLOCATION 32-bit size");
+_Static_assert(sizeof(A740_D3DDDI_MAKERESIDENT) == 40, "MAKERESIDENT 32-bit size");
+_Static_assert(sizeof(A740_D3DDDI_MAPGPUVIRTUALADDRESS) == 104, "MAPGPUVA 32-bit size");
+#endif
+
+struct fd_wddm_vidmm_bo {
+   D3DKMT_HANDLE hAlloc;
+   uint64_t      gpuVa;
+   uint64_t      mapFence;
+   uint64_t      size;
+   void         *lockPtr;
+   uint64_t      lastUsedMs;
+   uint32_t      lockCount;
+   uint8_t       resident;
+   uint8_t       pinned;
+};
+
+struct fd_wddm_lock_entry {
+   void                      *ptr;
+   int                        fd;
+   uint32_t                   handle;
+   D3DKMT_HANDLE              hAlloc;
+   struct fd_wddm_lock_entry *next;
+};
+
+static SRWLOCK g_vidmm_locks_lock = SRWLOCK_INIT;
+static struct fd_wddm_lock_entry *g_vidmm_locks[FD_WDDM_VIDMM_LOCK_BUCKETS];
+
+#ifdef _MSC_VER
+static __declspec(thread) int tls_scanout_hint = 0;
+#else
+static __thread int tls_scanout_hint = 0;
+#endif
 
 typedef void (*fd_wddm_cleanup_fn)(void *ctx);
 
@@ -48,7 +267,10 @@ struct fd_wddm_slot {
    fd_wddm_escape_fn escape;
    fd_wddm_cleanup_fn cleanup;
    void *ctx;
-   int refs;
+   int open_refs;
+   volatile LONG refs;
+   bool closing;
+   volatile LONG scanout_v2; /* 0 unknown, 1 supported, -1 V1 only */
    /* Per-fd BO madvise metadata + per-slot lock so concurrent devices in one process
     * (e.g. DWM, Edge, Steam) NEVER collide on handle indices or contend on a global lock! */
    SRWLOCK   bo_meta_lock;
@@ -58,6 +280,63 @@ struct fd_wddm_slot {
 
 static struct fd_wddm_slot fds[FD_WDDM_MAX];
 static SRWLOCK fds_lock = SRWLOCK_INIT;
+
+static int
+fd_wddm_slot_acquire(int fd, fd_wddm_escape_fn *out_fn, void **out_ctx)
+{
+   int i = fd - FD_WDDM_BASE;
+   if (i < 0 || i >= FD_WDDM_MAX)
+      return -1;
+   AcquireSRWLockShared(&fds_lock);
+   if (fds[i].closing || !fds[i].escape || InterlockedCompareExchange(&fds[i].refs, 0, 0) <= 0) {
+      ReleaseSRWLockShared(&fds_lock);
+      return -1;
+   }
+   InterlockedIncrement(&fds[i].refs);
+   if (out_fn)
+      *out_fn = fds[i].escape;
+   if (out_ctx)
+      *out_ctx = fds[i].ctx;
+   ReleaseSRWLockShared(&fds_lock);
+   return i;
+}
+
+static void
+fd_wddm_slot_release(int i)
+{
+   if (i < 0 || i >= FD_WDDM_MAX)
+      return;
+   if (InterlockedDecrement(&fds[i].refs) != 0)
+      return;
+
+   fd_wddm_cleanup_fn cleanup = NULL;
+   void *ctx = NULL;
+   uint32_t *sz = NULL;
+   uint8_t *mv = NULL;
+
+   AcquireSRWLockExclusive(&fds_lock);
+   if (InterlockedCompareExchange(&fds[i].refs, 0, 0) == 0 && fds[i].closing) {
+      fds[i].closing = false;
+      InterlockedExchange(&fds[i].scanout_v2, 0);
+      cleanup = fds[i].cleanup;
+      ctx = fds[i].ctx;
+      fds[i].escape = NULL;
+      fds[i].cleanup = NULL;
+      fds[i].ctx = NULL;
+      AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
+      sz = fds[i].bo_size_kb;
+      mv = fds[i].bo_madv_sent;
+      fds[i].bo_size_kb = NULL;
+      fds[i].bo_madv_sent = NULL;
+      ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
+   }
+   ReleaseSRWLockExclusive(&fds_lock);
+
+   free(sz);
+   free(mv);
+   if (cleanup)
+      cleanup(ctx);
+}
 
 static int
 fd_wddm_open_internal(fd_wddm_escape_fn escape, void *ctx, fd_wddm_cleanup_fn cleanup)
@@ -73,11 +352,14 @@ fd_wddm_open_internal(fd_wddm_escape_fn escape, void *ctx, fd_wddm_cleanup_fn cl
 
    AcquireSRWLockExclusive(&fds_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
-      if (fds[i].refs == 0) {
+      if (!fds[i].escape && !fds[i].closing && InterlockedCompareExchange(&fds[i].refs, 0, 0) == 0) {
          fds[i].escape = escape;
          fds[i].cleanup = cleanup;
          fds[i].ctx = ctx;
-         fds[i].refs = 1;
+         fds[i].open_refs = 1;
+         fds[i].closing = false;
+         InterlockedExchange(&fds[i].refs, 1);
+         InterlockedExchange(&fds[i].scanout_v2, 0);
          fds[i].bo_size_kb = sz;
          fds[i].bo_madv_sent = mv;
          ret = FD_WDDM_BASE + i;
@@ -101,6 +383,7 @@ fd_wddm_open(fd_wddm_escape_fn escape, void *ctx)
 
 /* ---- Standalone GDI32 D3DKMT escape channel for Vulkan Turnip & OpenGL WGL ICDs ---- */
 struct fd_wddm_kmt_ctx {
+   LUID luid;
    HMODULE gdi32;
    D3DKMT_HANDLE hAdapter;
    D3DKMT_HANDLE hDevice;
@@ -113,6 +396,31 @@ struct fd_wddm_kmt_ctx {
    PFND3DKMT_CREATECONTEXT pfnCreateContext;
    PFND3DKMT_DESTROYCONTEXT pfnDestroyContext;
    PFND3DKMT_RENDER pfnRender;
+   /* WDDM 2.7 VidMm (dxgmms2) BO backing state */
+   PFNA740_CREATEALLOCATION2 pfnCreateAllocation2;
+   PFNA740_DESTROYALLOCATION2 pfnDestroyAllocation2;
+   PFNA740_CREATEPAGINGQUEUE pfnCreatePagingQueue;
+   PFNA740_DESTROYPAGINGQUEUE pfnDestroyPagingQueue;
+   PFNA740_MAKERESIDENT pfnMakeResident;
+   PFNA740_EVICT pfnEvict;
+   PFNA740_LOCK2 pfnLock2;
+   PFNA740_UNLOCK2 pfnUnlock2;
+   PFNA740_MAPGPUVIRTUALADDRESS pfnMapGpuVa;
+   PFNA740_FREEGPUVIRTUALADDRESS pfnFreeGpuVa;
+   PFNA740_WAITFORSYNCOBJFROMCPU pfnWaitSyncFromCpu;
+   PFNA740_REGISTERTRIMNOTIFICATION pfnRegisterTrim;
+   PFNA740_UNREGISTERTRIMNOTIFICATION pfnUnregisterTrim;
+   D3DKMT_HANDLE hPagingQueue;
+   D3DKMT_HANDLE hPagingSync;
+   volatile uint64_t *pagingFenceVa;
+   void *trimRegHandle;
+   uint64_t vidmmMinBytes;
+   bool vidmmReady;
+   SRWLOCK residencyLock;
+   PTP_TIMER idleTimer;
+   volatile LONG stopping;
+   int ownerFd;
+   struct fd_wddm_vidmm_bo *vidmmChunks[FD_WDDM_VIDMM_CHUNKS];
    D3DKMT_HANDLE hTelemContext;
    void *telemCmdBuf;
    UINT telemCmdBufSize;
@@ -123,6 +431,7 @@ struct fd_wddm_kmt_ctx {
    LONG telemLock;
    LONGLONG lastTelemQpc;
    LONGLONG qpcFreq;
+   int page_offsets; /* 0 unknown, 1 handle-based, -1 opaque */
 };
 
 /* Fire-and-forget Node 0 (3D) telemetry ping carrying A740_TELEM_MAGIC ('TELM') so
@@ -133,19 +442,19 @@ fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
 {
    if (!k || !k->pfnCreateContext || !k->pfnRender || k->qpcFreq <= 0)
       return;
-   if (k->telemTried && !k->hTelemContext)
-      return;
-
    LARGE_INTEGER now;
    QueryPerformanceCounter(&now);
-   LONGLONG minTicks = (k->qpcFreq * 8LL) / 1000LL; /* <= 1 ping per 8 ms */
-   if (k->lastTelemQpc > 0 && (now.QuadPart - k->lastTelemQpc) < minTicks)
+   LONGLONG minTicks = (k->qpcFreq * 32LL) / 1000LL; /* <= 1 ping per 32 ms (~31 Hz, plenty for 1 Hz Task Manager) */
+   LONGLONG last = __atomic_load_n(&k->lastTelemQpc, __ATOMIC_RELAXED);
+   if (last > 0 && (now.QuadPart - last) < minTicks)
       return;
 
    if (InterlockedCompareExchange(&k->telemLock, 1, 0) != 0)
       return;
 
-   if (k->lastTelemQpc > 0 && (now.QuadPart - k->lastTelemQpc) < minTicks) {
+   last = __atomic_load_n(&k->lastTelemQpc, __ATOMIC_RELAXED);
+   if ((last > 0 && (now.QuadPart - last) < minTicks) ||
+       (k->telemTried && !k->hTelemContext)) {
       InterlockedExchange(&k->telemLock, 0);
       return;
    }
@@ -185,8 +494,11 @@ fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
       rc.NewAllocationListSize = k->telemAllocListSize;
       rc.NewPatchLocationListSize = k->telemPatchListSize;
 
-      k->lastTelemQpc = now.QuadPart;
-      if (NT_SUCCESS(k->pfnRender(&rc))) {
+      __atomic_store_n(&k->lastTelemQpc, now.QuadPart, __ATOMIC_RELAXED);
+      int64_t start = fd_wddm_trace_begin();
+      NTSTATUS status = k->pfnRender(&rc);
+      fd_wddm_trace_end(FD_WDDM_TELEMETRY, start);
+      if (NT_SUCCESS(status)) {
          k->telemFailCount = 0;
          if (rc.pNewCommandBuffer) {
             k->telemCmdBuf = rc.pNewCommandBuffer;
@@ -195,7 +507,7 @@ fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
          }
          if (rc.QueuedBufferCount >= 3u) {
             /* Back off slightly if EngThread already has telemetry buffers queued */
-            k->lastTelemQpc = now.QuadPart + minTicks;
+            __atomic_store_n(&k->lastTelemQpc, now.QuadPart + minTicks, __ATOMIC_RELAXED);
          }
       } else {
          if (++k->telemFailCount >= 4 && k->pfnDestroyContext) {
@@ -213,19 +525,461 @@ fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
 }
 
 static int
+fd_wddm_escape_needs_device(const void *data, unsigned size)
+{
+   const struct topazgpu_escape *te = (const struct topazgpu_escape *)data;
+   if (!te || size < sizeof(*te) || te->magic != TOPAZGPU_ESC_MAGIC)
+      return 1;
+   /* Blocking wait and read-only query escapes do not use E->hDevice in the KMD.
+    * Passing hDevice = 0 avoids dxgkrnl's exclusive DXGDEVICE lock so async
+    * presenter scanout waits and syncobj waits never serialize vkQueueSubmit /
+    * DRM_MSM_GEM_SUBMIT on the render thread. */
+   switch (te->nr) {
+   case TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2:
+   case TOPAZGPU_NR_SYNCOBJ_WAIT:
+   case TOPAZGPU_NR_SYNCOBJ_TIMELINE_WAIT:
+   case TOPAZGPU_NR_SYNCOBJ_QUERY:
+   case DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE:
+   case DRM_COMMAND_BASE + DRM_MSM_GEM_CPU_PREP:
+   case DRM_COMMAND_BASE + DRM_MSM_GEM_CPU_FINI:
+   case DRM_COMMAND_BASE + DRM_MSM_GET_PARAM:
+   case TOPAZGPU_NR_VERSION:
+   case TOPAZGPU_NR_GET_CAP:
+   case TOPAZGPU_NR_GET_MEM_STATS:
+      return 0;
+   default:
+      return 1;
+   }
+}
+
+static int
 fd_wddm_kmt_escape(void *ctx, void *data, unsigned size)
 {
    struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
    D3DKMT_ESCAPE esc;
+   int need_device;
    if (!k || !k->pfnEscape)
       return -1;
+   need_device = fd_wddm_escape_needs_device(data, size);
    memset(&esc, 0, sizeof(esc));
    esc.hAdapter = k->hAdapter;
-   esc.hDevice = k->hDevice;
+   esc.hDevice = need_device ? k->hDevice : 0;
    esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
    esc.pPrivateDriverData = data;
    esc.PrivateDriverDataSize = size;
-   return NT_SUCCESS(k->pfnEscape(&esc)) ? 0 : -1;
+   if (NT_SUCCESS(k->pfnEscape(&esc)))
+      return 0;
+   if (!need_device && k->hDevice) {
+      esc.hDevice = k->hDevice;
+      int64_t start = fd_wddm_trace_begin();
+      NTSTATUS status = k->pfnEscape(&esc);
+      fd_wddm_trace_end(FD_WDDM_RETRY, start);
+      return NT_SUCCESS(status) ? 0 : -1;
+   }
+   return -1;
+}
+
+static inline unsigned
+fd_wddm_lock_bucket(const void *ptr)
+{
+   uintptr_t v = (uintptr_t)ptr >> 12;
+   return (unsigned)((v ^ (v >> 8) ^ (v >> 16)) & (FD_WDDM_VIDMM_LOCK_BUCKETS - 1u));
+}
+
+static void
+fd_wddm_lock_table_add(void *ptr, int fd, uint32_t handle, D3DKMT_HANDLE hAlloc)
+{
+   struct fd_wddm_lock_entry *e = (struct fd_wddm_lock_entry *)malloc(sizeof(*e));
+   if (!e)
+      return;
+   e->ptr = ptr;
+   e->fd = fd;
+   e->handle = handle;
+   e->hAlloc = hAlloc;
+   unsigned b = fd_wddm_lock_bucket(ptr);
+   AcquireSRWLockExclusive(&g_vidmm_locks_lock);
+   e->next = g_vidmm_locks[b];
+   g_vidmm_locks[b] = e;
+   ReleaseSRWLockExclusive(&g_vidmm_locks_lock);
+}
+
+static void
+fd_wddm_lock_table_remove(void *ptr, int fd, uint32_t handle)
+{
+   unsigned b = fd_wddm_lock_bucket(ptr);
+   AcquireSRWLockExclusive(&g_vidmm_locks_lock);
+   struct fd_wddm_lock_entry **pp = &g_vidmm_locks[b];
+   while (*pp) {
+      struct fd_wddm_lock_entry *cur = *pp;
+      if (cur->ptr == ptr && cur->fd == fd && cur->handle == handle) {
+         *pp = cur->next;
+         free(cur);
+         break;
+      }
+      pp = &cur->next;
+   }
+   ReleaseSRWLockExclusive(&g_vidmm_locks_lock);
+}
+
+static struct fd_wddm_vidmm_bo *
+fd_wddm_vidmm_get(struct fd_wddm_kmt_ctx *k, uint32_t handle, bool alloc_chunk)
+{
+   if (!k || handle == 0u || handle >= FD_WDDM_HANDLE_MAX)
+      return NULL;
+   uint32_t ci = handle / FD_WDDM_VIDMM_CHUNK_SZ;
+   uint32_t ei = handle % FD_WDDM_VIDMM_CHUNK_SZ;
+   struct fd_wddm_vidmm_bo *chunk = k->vidmmChunks[ci];
+   if (!chunk) {
+      if (!alloc_chunk)
+         return NULL;
+      chunk = (struct fd_wddm_vidmm_bo *)calloc(FD_WDDM_VIDMM_CHUNK_SZ, sizeof(*chunk));
+      if (!chunk)
+         return NULL;
+      k->vidmmChunks[ci] = chunk;
+   }
+   return &chunk[ei];
+}
+
+static bool
+fd_wddm_vidmm_wait_fence(struct fd_wddm_kmt_ctx *k, uint64_t target)
+{
+   if (!target || (k->pagingFenceVa &&
+                   __atomic_load_n(k->pagingFenceVa, __ATOMIC_ACQUIRE) >= target))
+      return true;
+   if (!k->pfnWaitSyncFromCpu || !k->hPagingSync)
+      return false;
+   D3DKMT_HANDLE obj = k->hPagingSync;
+   UINT64 val = target;
+   A740_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w;
+   memset(&w, 0, sizeof(w));
+   w.hDevice = k->hDevice;
+   w.ObjectCount = 1u;
+   w.ObjectHandleArray = &obj;
+   w.FenceValueArray = &val;
+   return NT_SUCCESS(k->pfnWaitSyncFromCpu(&w));
+}
+
+static uint64_t
+fd_wddm_vidmm_evict_idle_locked(struct fd_wddm_kmt_ctx *k, uint64_t min_idle_ms, uint64_t target_bytes)
+{
+   if (!k || !k->vidmmReady || !k->pfnEvict || target_bytes == 0ULL)
+      return 0ULL;
+   uint64_t now_ms = GetTickCount64();
+   uint64_t evicted_bytes = 0ULL;
+   while (evicted_bytes < target_bytes) {
+      D3DKMT_HANDLE batch[64];
+      struct fd_wddm_vidmm_bo *batch_bos[64];
+      uint32_t cnt = 0u;
+      uint64_t batch_bytes = 0ULL;
+      for (uint32_t ci = 0u;
+           ci < FD_WDDM_VIDMM_CHUNKS && cnt < 64u && (evicted_bytes + batch_bytes < target_bytes);
+           ci++) {
+         struct fd_wddm_vidmm_bo *chunk = k->vidmmChunks[ci];
+         if (!chunk)
+            continue;
+         for (uint32_t ei = 0u; ei < FD_WDDM_VIDMM_CHUNK_SZ && cnt < 64u; ei++) {
+            struct fd_wddm_vidmm_bo *vb = &chunk[ei];
+            if (!vb->hAlloc || !vb->resident || vb->pinned || vb->lockCount > 0u)
+               continue;
+            if (min_idle_ms > 0ULL && vb->size < (256ULL * 1024ULL))
+               continue;
+            if (min_idle_ms > 0ULL && now_ms >= vb->lastUsedMs &&
+                (now_ms - vb->lastUsedMs) < min_idle_ms)
+               continue;
+            batch[cnt] = vb->hAlloc;
+            batch_bos[cnt] = vb;
+            cnt++;
+            batch_bytes += vb->size;
+            if (evicted_bytes + batch_bytes >= target_bytes)
+               break;
+         }
+      }
+      if (cnt == 0u)
+         break;
+      A740_D3DKMT_EVICT ev;
+      memset(&ev, 0, sizeof(ev));
+      ev.hDevice = k->hDevice;
+      ev.NumAllocations = cnt;
+      ev.AllocationList = batch;
+      if (NT_SUCCESS(k->pfnEvict(&ev))) {
+         for (uint32_t j = 0u; j < cnt; j++)
+            batch_bos[j]->resident = 0u;
+         evicted_bytes += batch_bytes;
+      } else {
+         break;
+      }
+   }
+   return evicted_bytes;
+}
+
+static VOID CALLBACK
+fd_wddm_vidmm_idle_timer(PTP_CALLBACK_INSTANCE instance, void *arg, PTP_TIMER timer)
+{
+   (void)instance;
+   (void)timer;
+   struct fd_wddm_kmt_ctx *k = arg;
+   if (!TryAcquireSRWLockExclusive(&k->residencyLock))
+      return;
+   if (InterlockedCompareExchange(&k->stopping, 0, 0) == 0)
+      (void)fd_wddm_vidmm_evict_idle_locked(k, 15000ULL, 256ULL * 1024ULL * 1024ULL);
+   ReleaseSRWLockExclusive(&k->residencyLock);
+}
+
+/* Called with residencyLock held exclusively. */
+static void
+fd_wddm_vidmm_ensure_idle_timer(struct fd_wddm_kmt_ctx *k)
+{
+   if (k->idleTimer)
+      return;
+   k->idleTimer = CreateThreadpoolTimer(fd_wddm_vidmm_idle_timer, k, NULL);
+   if (k->idleTimer) {
+      LARGE_INTEGER interval;
+      interval.QuadPart = -5000LL * 10000LL;
+      FILETIME due = {interval.LowPart, (DWORD)interval.HighPart};
+      SetThreadpoolTimer(k->idleTimer, &due, 5000u, 0u);
+   }
+}
+
+static VOID APIENTRY
+fd_wddm_vidmm_trim_cb(A740_D3DKMT_TRIMNOTIFICATION *tn)
+{
+   if (!tn || !tn->Context)
+      return;
+   struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)tn->Context;
+   if (InterlockedCompareExchange(&k->stopping, 0, 0) != 0)
+      return;
+   uint64_t target = tn->NumBytesToTrim ? tn->NumBytesToTrim : (64ULL * 1024ULL * 1024ULL);
+   /* A trim callback may be delivered while a submission is waiting on
+    * paging. Do not wait on the very client that is asking VidMm for space. */
+   if (!TryAcquireSRWLockExclusive(&k->residencyLock))
+      return;
+   if (InterlockedCompareExchange(&k->stopping, 0, 0) == 0)
+      (void)fd_wddm_vidmm_evict_idle_locked(k, 0ULL, target);
+   ReleaseSRWLockExclusive(&k->residencyLock);
+}
+
+static bool
+fd_wddm_vidmm_make_resident_one_locked(struct fd_wddm_kmt_ctx *k, struct fd_wddm_vidmm_bo *vb, bool force)
+{
+   if (!k || !vb || !vb->hAlloc)
+      return false;
+   if (vb->resident && !force)
+      return true;
+   D3DKMT_HANDLE h = vb->hAlloc;
+   A740_D3DDDI_MAKERESIDENT mr;
+   memset(&mr, 0, sizeof(mr));
+   mr.hPagingQueue = k->hPagingQueue;
+   mr.NumAllocations = 1u;
+   mr.AllocationList = &h;
+   NTSTATUS st = k->pfnMakeResident(&mr);
+   if (!NT_SUCCESS(st) && st != (NTSTATUS)0x00000103L /* STATUS_PENDING */)
+      return false;
+   uint64_t waitVal = mr.PagingFenceValue > vb->mapFence ? mr.PagingFenceValue : vb->mapFence;
+   if (!fd_wddm_vidmm_wait_fence(k, waitVal))
+      return false;
+   vb->mapFence = 0ULL;
+   vb->resident = 1u;
+   vb->lastUsedMs = GetTickCount64();
+   fd_wddm_vidmm_ensure_idle_timer(k);
+   return true;
+}
+
+static bool
+fd_wddm_vidmm_make_resident_submit_locked(struct fd_wddm_kmt_ctx *k,
+                                          const struct drm_msm_gem_submit_bo *bos,
+                                          uint32_t nr_bos, bool force)
+{
+   if (!k || !bos || nr_bos == 0u)
+      return true;
+   uint64_t now_ms = GetTickCount64();
+   uint32_t idx = 0u;
+   bool did_any = false;
+   while (idx < nr_bos) {
+      D3DKMT_HANDLE batch[256];
+      struct fd_wddm_vidmm_bo *batch_bos[256];
+      uint32_t cnt = 0u;
+      while (idx < nr_bos && cnt < 256u) {
+         uint32_t h = bos[idx++].handle;
+         struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, h, false);
+         if (!vb || !vb->hAlloc)
+            continue;
+         vb->lastUsedMs = now_ms;
+         if (!vb->resident || force) {
+            /* Deduplicate inside the same batch */
+            bool dup = false;
+            for (uint32_t d = 0u; d < cnt; d++) {
+               if (batch[d] == vb->hAlloc) { dup = true; break; }
+            }
+            if (!dup) {
+               batch[cnt] = vb->hAlloc;
+               batch_bos[cnt] = vb;
+               cnt++;
+            }
+         }
+      }
+      if (cnt == 0u)
+         break;
+      A740_D3DDDI_MAKERESIDENT mr;
+      memset(&mr, 0, sizeof(mr));
+      mr.hPagingQueue = k->hPagingQueue;
+      mr.NumAllocations = cnt;
+      mr.AllocationList = batch;
+      NTSTATUS st = k->pfnMakeResident(&mr);
+      if (!NT_SUCCESS(st) && st != (NTSTATUS)0x00000103L /* STATUS_PENDING */)
+         return false;
+      uint64_t maxFence = mr.PagingFenceValue;
+      for (uint32_t j = 0u; j < cnt; j++) {
+         if (batch_bos[j]->mapFence > maxFence)
+            maxFence = batch_bos[j]->mapFence;
+      }
+      if (!fd_wddm_vidmm_wait_fence(k, maxFence))
+         return false;
+      for (uint32_t j = 0u; j < cnt; j++) {
+         batch_bos[j]->mapFence = 0ULL;
+         batch_bos[j]->resident = 1u;
+      }
+      did_any = true;
+   }
+   if (did_any)
+      fd_wddm_vidmm_ensure_idle_timer(k);
+   return true;
+}
+
+/* Returns 0 on VidMm (or direct WC) success, 1 to fall back to standard DRM_MSM_GEM_NEW escape, <0 on hard error */
+static int
+fd_wddm_vidmm_gem_new(int slot, struct fd_wddm_kmt_ctx *k, struct drm_msm_gem_new *gn)
+{
+   if (!k || !k->vidmmReady || !gn)
+      return 1;
+   /* A GEM name outlives the exporting KMT device. Its backing must follow
+    * the KMD's last GEM reference, including DWM's imported reference. */
+   if (!(gn->flags & MSM_BO_NO_SHARE) ||
+       (gn->flags & (MSM_BO_SCANOUT | TOPAZGPU_GEM_F_VIDMM_SHELL)) != 0u || tls_scanout_hint != 0)
+      return 1;
+   if (gn->size < k->vidmmMinBytes || gn->size > 0x20000000ULL)
+      return 1;
+
+   uint64_t aligned = (gn->size + 4095ULL) & ~4095ULL;
+
+   /* Step 1: Request a VidMm shell BO handle from KMD (or let KMD fulfill WC scanout directly in 1 call!) */
+   union {
+      struct topazgpu_escape e;
+      uint64_t align8;
+   } pkt;
+   struct drm_msm_gem_new req = *gn;
+   req.flags |= TOPAZGPU_GEM_F_VIDMM_SHELL;
+   pkt.e.magic = TOPAZGPU_ESC_MAGIC;
+   pkt.e.nr = DRM_COMMAND_BASE + DRM_MSM_GEM_NEW;
+   pkt.e.size = sizeof(req);
+   pkt.e.ret = 0;
+   memcpy(pkt.e.data, &req, sizeof(req));
+   if (fd_wddm_kmt_escape(k, &pkt.e, sizeof(pkt.e)) != 0 || pkt.e.ret != 0)
+      return 1;
+   memcpy(&req, pkt.e.data, sizeof(req));
+   if (req.handle == 0u || req.handle >= FD_WDDM_HANDLE_MAX)
+      return 1;
+
+   if ((req.flags & TOPAZGPU_GEM_F_VIDMM_SHELL) == 0u) {
+      /* KMD fulfilled this as a ready WC scanout BO directly (no VidMm needed!) */
+      gn->handle = req.handle;
+      AcquireSRWLockExclusive(&fds[slot].bo_meta_lock);
+      if (fds[slot].bo_size_kb && fds[slot].bo_madv_sent) {
+         fds[slot].bo_size_kb[req.handle] = (uint32_t)((aligned + 1023ULL) / 1024ULL);
+         fds[slot].bo_madv_sent[req.handle] = 0u;
+      }
+      ReleaseSRWLockExclusive(&fds[slot].bo_meta_lock);
+      return 0;
+   }
+
+   /* Reserve tracking before allocating a KMT object. An untracked shell
+    * could never be made resident or released by the submit/close paths. */
+   AcquireSRWLockExclusive(&k->residencyLock);
+   struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, req.handle, true);
+   ReleaseSRWLockExclusive(&k->residencyLock);
+
+   /* Step 2: Back shell BO handle with a real WDDM 2.7 dxgmms2 allocation (IN-only PrivateDriverData!) */
+   struct topazgpu_alloc priv;
+   memset(&priv, 0, sizeof(priv));
+   priv.magic = TOPAZGPU_ALLOC_MAGIC;
+   priv.kind = TOPAZGPU_ALLOC_VIDMM_BO;
+   priv.bo = req.handle;
+   priv.size = (unsigned)aligned;
+   priv.flags = TOPAZGPU_ALLOC_F_VIDMM_BO;
+   priv.reserved[0] = gn->flags;
+
+   A740_D3DDDI_ALLOCATIONINFO2 ai;
+   memset(&ai, 0, sizeof(ai));
+   ai.pPrivateDriverData = &priv;
+   ai.PrivateDriverDataSize = sizeof(priv);
+
+   A740_D3DKMT_CREATEALLOCATION ca;
+   memset(&ca, 0, sizeof(ca));
+   ca.hDevice = k->hDevice;
+   ca.NumAllocations = 1u;
+   ca.pAllocationInfo2 = &ai;
+
+   NTSTATUS st;
+   if (vb)
+      st = k->pfnCreateAllocation2(&ca);
+   if (!vb || !NT_SUCCESS(st) || !ai.hAllocation) {
+      /* Clean up unused shell handle and fall back */
+      struct drm_gem_close gc = { req.handle, 0 };
+      pkt.e.magic = TOPAZGPU_ESC_MAGIC;
+      pkt.e.nr = TOPAZGPU_NR_GEM_CLOSE;
+      pkt.e.size = sizeof(gc);
+      pkt.e.ret = 0;
+      memcpy(pkt.e.data, &gc, sizeof(gc));
+      (void)fd_wddm_kmt_escape(k, &pkt.e, sizeof(pkt.e));
+      return 1;
+   }
+
+   /* Step 3: Reserve WDDM GpuMmu VA without forcing residency yet (true lazy allocation!) */
+   A740_D3DDDI_MAPGPUVIRTUALADDRESS mg;
+   memset(&mg, 0, sizeof(mg));
+   mg.hPagingQueue = k->hPagingQueue;
+   mg.hAllocation = ai.hAllocation;
+   mg.SizeInPages = aligned >> 12;
+   mg.Protection = 1ULL; /* Write=1 */
+   st = k->pfnMapGpuVa(&mg);
+   if (!NT_SUCCESS(st) && st != (NTSTATUS)0x00000103L /* STATUS_PENDING */) {
+      struct drm_gem_close gc = { req.handle, 0 };
+      pkt.e.magic = TOPAZGPU_ESC_MAGIC;
+      pkt.e.nr = TOPAZGPU_NR_GEM_CLOSE;
+      pkt.e.size = sizeof(gc);
+      pkt.e.ret = 0;
+      memcpy(pkt.e.data, &gc, sizeof(gc));
+      (void)fd_wddm_kmt_escape(k, &pkt.e, sizeof(pkt.e));
+      D3DKMT_HANDLE ha = ai.hAllocation;
+      A740_D3DKMT_DESTROYALLOCATION2 da;
+      memset(&da, 0, sizeof(da));
+      da.hDevice = k->hDevice;
+      da.phAllocationList = &ha;
+      da.AllocationCount = 1u;
+      (void)k->pfnDestroyAllocation2(&da);
+      return 1;
+   }
+
+   AcquireSRWLockExclusive(&k->residencyLock);
+   vb->hAlloc = ai.hAllocation;
+   vb->gpuVa = mg.VirtualAddress;
+   vb->mapFence = mg.PagingFenceValue;
+   vb->size = aligned;
+   vb->lockPtr = NULL;
+   vb->lockCount = 0u;
+   vb->lastUsedMs = GetTickCount64();
+   vb->resident = 0u;
+   vb->pinned = 0u;
+   ReleaseSRWLockExclusive(&k->residencyLock);
+
+   AcquireSRWLockExclusive(&fds[slot].bo_meta_lock);
+   if (fds[slot].bo_size_kb && fds[slot].bo_madv_sent) {
+      fds[slot].bo_size_kb[req.handle] = (uint32_t)((aligned + 1023ULL) / 1024ULL);
+      fds[slot].bo_madv_sent[req.handle] = 0u;
+   }
+   ReleaseSRWLockExclusive(&fds[slot].bo_meta_lock);
+
+   gn->handle = req.handle;
+   return 0;
 }
 
 static void
@@ -234,6 +988,76 @@ fd_wddm_kmt_cleanup(void *ctx)
    struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
    if (!k)
       return;
+   InterlockedExchange(&k->stopping, 1);
+   if (k->trimRegHandle && k->pfnUnregisterTrim) {
+      A740_D3DKMT_UNREGISTERTRIMNOTIFICATION ut;
+      memset(&ut, 0, sizeof(ut));
+      ut.Handle = k->trimRegHandle;
+      ut.Callback = fd_wddm_vidmm_trim_cb;
+      (void)k->pfnUnregisterTrim(&ut);
+      k->trimRegHandle = NULL;
+   }
+   if (k->idleTimer) {
+      SetThreadpoolTimer(k->idleTimer, NULL, 0, 0);
+      WaitForThreadpoolTimerCallbacks(k->idleTimer, TRUE);
+      CloseThreadpoolTimer(k->idleTimer);
+   }
+   /* Cleanly release any still-tracked VidMm BOs before destroying paging queue / device */
+   AcquireSRWLockExclusive(&k->residencyLock);
+   for (uint32_t ci = 0u; ci < FD_WDDM_VIDMM_CHUNKS; ci++) {
+      struct fd_wddm_vidmm_bo *chunk = k->vidmmChunks[ci];
+      if (!chunk)
+         continue;
+      for (uint32_t ei = 0u; ei < FD_WDDM_VIDMM_CHUNK_SZ; ei++) {
+         struct fd_wddm_vidmm_bo *vb = &chunk[ei];
+         if (!vb->hAlloc)
+            continue;
+         uint32_t h = ci * FD_WDDM_VIDMM_CHUNK_SZ + ei;
+         if (vb->lockPtr) {
+            fd_wddm_lock_table_remove(vb->lockPtr, k->ownerFd, h);
+            if (k->pfnUnlock2) {
+               A740_D3DKMT_UNLOCK2 ul = { k->hDevice, vb->hAlloc };
+               (void)k->pfnUnlock2(&ul);
+            }
+            vb->lockPtr = NULL;
+            vb->lockCount = 0u;
+         }
+         if (vb->resident && k->pfnEvict) {
+            D3DKMT_HANDLE ha = vb->hAlloc;
+            A740_D3DKMT_EVICT ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.hDevice = k->hDevice;
+            ev.NumAllocations = 1u;
+            ev.AllocationList = &ha;
+            (void)k->pfnEvict(&ev);
+            vb->resident = 0u;
+         }
+         if (vb->gpuVa && k->pfnFreeGpuVa) {
+            A740_D3DKMT_FREEGPUVIRTUALADDRESS fg = { k->hAdapter, vb->gpuVa, vb->size };
+            (void)k->pfnFreeGpuVa(&fg);
+         }
+         if (k->pfnDestroyAllocation2) {
+            D3DKMT_HANDLE ha = vb->hAlloc;
+            A740_D3DKMT_DESTROYALLOCATION2 da;
+            memset(&da, 0, sizeof(da));
+            da.hDevice = k->hDevice;
+            da.phAllocationList = &ha;
+            da.AllocationCount = 1u;
+            (void)k->pfnDestroyAllocation2(&da);
+         }
+         vb->hAlloc = 0;
+      }
+      free(chunk);
+      k->vidmmChunks[ci] = NULL;
+   }
+   ReleaseSRWLockExclusive(&k->residencyLock);
+   if (k->hPagingQueue && k->pfnDestroyPagingQueue) {
+      A740_D3DDDI_DESTROYPAGINGQUEUE dpq = { k->hPagingQueue };
+      (void)k->pfnDestroyPagingQueue(&dpq);
+      k->hPagingQueue = 0;
+      k->hPagingSync = 0;
+      k->pagingFenceVa = NULL;
+   }
    if (k->hTelemContext && k->pfnDestroyContext) {
       D3DKMT_DESTROYCONTEXT dc;
       memset(&dc, 0, sizeof(dc));
@@ -310,6 +1134,7 @@ fd_wddm_open_kmt(void)
       return -1;
    }
 
+   LUID luid = {0};
    D3DKMT_HANDLE matchedAdapter = 0;
    D3DKMT_HANDLE matchedDevice = 0;
 
@@ -333,6 +1158,7 @@ fd_wddm_open_kmt(void)
                      if (NT_SUCCESS(pfnCreateDev(&cd))) {
                         if (fd_wddm_probe_adapter(pfnEscape, ha, cd.hDevice)) {
                            matchedAdapter = ha;
+                           luid = infos[i].AdapterLuid;
                            matchedDevice = cd.hDevice;
                            continue;
                         }
@@ -362,6 +1188,7 @@ fd_wddm_open_kmt(void)
             if (NT_SUCCESS(pfnCreateDev(&cd))) {
                if (fd_wddm_probe_adapter(pfnEscape, oa.hAdapter, cd.hDevice)) {
                   matchedAdapter = oa.hAdapter;
+                  luid = oa.AdapterLuid;
                   matchedDevice = cd.hDevice;
                } else {
                   D3DKMT_DESTROYDEVICE dd = { cd.hDevice };
@@ -393,6 +1220,7 @@ fd_wddm_open_kmt(void)
       return -1;
    }
    k->gdi32 = gdi32;
+   k->luid = luid;
    k->hAdapter = matchedAdapter;
    k->hDevice = matchedDevice;
    k->pfnEscape = pfnEscape;
@@ -408,8 +1236,57 @@ fd_wddm_open_kmt(void)
       (PFND3DKMT_CREATECONTEXT)GetProcAddress(gdi32, "D3DKMTCreateContext");
    k->pfnDestroyContext =
       (PFND3DKMT_DESTROYCONTEXT)GetProcAddress(gdi32, "D3DKMTDestroyContext");
-   k->pfnRender =
-      (PFND3DKMT_RENDER)GetProcAddress(gdi32, "D3DKMTRender");
+   const char *telemetry = getenv("TOPAZ_KMT_TELEMETRY");
+   if (!telemetry || strcmp(telemetry, "0"))
+      k->pfnRender = (PFND3DKMT_RENDER)GetProcAddress(gdi32, "D3DKMTRender");
+   InitializeSRWLock(&k->residencyLock);
+   k->pfnCreateAllocation2 = (PFNA740_CREATEALLOCATION2)GetProcAddress(gdi32, "D3DKMTCreateAllocation2");
+   k->pfnDestroyAllocation2 = (PFNA740_DESTROYALLOCATION2)GetProcAddress(gdi32, "D3DKMTDestroyAllocation2");
+   k->pfnCreatePagingQueue = (PFNA740_CREATEPAGINGQUEUE)GetProcAddress(gdi32, "D3DKMTCreatePagingQueue");
+   k->pfnDestroyPagingQueue = (PFNA740_DESTROYPAGINGQUEUE)GetProcAddress(gdi32, "D3DKMTDestroyPagingQueue");
+   k->pfnMakeResident = (PFNA740_MAKERESIDENT)GetProcAddress(gdi32, "D3DKMTMakeResident");
+   k->pfnEvict = (PFNA740_EVICT)GetProcAddress(gdi32, "D3DKMTEvict");
+   k->pfnLock2 = (PFNA740_LOCK2)GetProcAddress(gdi32, "D3DKMTLock2");
+   k->pfnUnlock2 = (PFNA740_UNLOCK2)GetProcAddress(gdi32, "D3DKMTUnlock2");
+   k->pfnMapGpuVa = (PFNA740_MAPGPUVIRTUALADDRESS)GetProcAddress(gdi32, "D3DKMTMapGpuVirtualAddress");
+   k->pfnFreeGpuVa = (PFNA740_FREEGPUVIRTUALADDRESS)GetProcAddress(gdi32, "D3DKMTFreeGpuVirtualAddress");
+   k->pfnWaitSyncFromCpu = (PFNA740_WAITFORSYNCOBJFROMCPU)GetProcAddress(gdi32, "D3DKMTWaitForSynchronizationObjectFromCpu");
+   k->pfnRegisterTrim = (PFNA740_REGISTERTRIMNOTIFICATION)GetProcAddress(gdi32, "D3DKMTRegisterTrimNotification");
+   k->pfnUnregisterTrim = (PFNA740_UNREGISTERTRIMNOTIFICATION)GetProcAddress(gdi32, "D3DKMTUnregisterTrimNotification");
+   const char *vidmm_env = getenv("TOPAZ_VIDMM_BO");
+   bool want_vidmm = (!vidmm_env || strcmp(vidmm_env, "0") != 0);
+   k->vidmmMinBytes = 64ULL * 1024ULL;
+   const char *min_kb_env = getenv("TOPAZ_VIDMM_MIN_KB");
+   if (min_kb_env && min_kb_env[0] != '\0') {
+      unsigned long v = strtoul(min_kb_env, NULL, 10);
+      k->vidmmMinBytes = (v > 0ul) ? ((uint64_t)v * 1024ULL) : 4096ULL;
+   }
+   if (want_vidmm &&
+       k->pfnCreateAllocation2 && k->pfnDestroyAllocation2 &&
+       k->pfnCreatePagingQueue && k->pfnDestroyPagingQueue &&
+       k->pfnMakeResident && k->pfnEvict &&
+       k->pfnLock2 && k->pfnUnlock2 &&
+       k->pfnMapGpuVa && k->pfnFreeGpuVa && k->pfnWaitSyncFromCpu) {
+      A740_D3DKMT_CREATEPAGINGQUEUE pq;
+      memset(&pq, 0, sizeof(pq));
+      pq.hDevice = k->hDevice;
+      if (NT_SUCCESS(k->pfnCreatePagingQueue(&pq)) && pq.hPagingQueue) {
+         k->hPagingQueue = pq.hPagingQueue;
+         k->hPagingSync = pq.hSyncObject;
+         k->pagingFenceVa = (volatile uint64_t *)pq.FenceValueCPUVirtualAddress;
+         k->vidmmReady = true;
+         if (k->pfnRegisterTrim && k->pfnUnregisterTrim) {
+            A740_D3DKMT_REGISTERTRIMNOTIFICATION rt;
+            memset(&rt, 0, sizeof(rt));
+            rt.AdapterLuid = k->luid;
+            rt.hDevice = k->hDevice;
+            rt.Callback = fd_wddm_vidmm_trim_cb;
+            rt.Context = k;
+            if (NT_SUCCESS(k->pfnRegisterTrim(&rt)))
+               k->trimRegHandle = rt.Handle;
+         }
+      }
+   }
    {
       LARGE_INTEGER freq;
       if (QueryPerformanceFrequency(&freq))
@@ -419,6 +1296,8 @@ fd_wddm_open_kmt(void)
    int fd = fd_wddm_open_internal(fd_wddm_kmt_escape, k, fd_wddm_kmt_cleanup);
    if (fd < 0)
       fd_wddm_kmt_cleanup(k);
+   else
+      k->ownerFd = fd;
    return fd;
 }
 
@@ -435,26 +1314,36 @@ fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
    if (out_size) *out_size = 0;
 
    int tmp_fd = -1;
+   int held_slot = -1;
    struct fd_wddm_kmt_ctx *k = NULL;
 
    if (fd >= FD_WDDM_BASE && fd < FD_WDDM_BASE + FD_WDDM_MAX) {
-      AcquireSRWLockShared(&fds_lock);
-      if (fds[fd - FD_WDDM_BASE].refs > 0 &&
-          fds[fd - FD_WDDM_BASE].escape == fd_wddm_kmt_escape) {
-         k = (struct fd_wddm_kmt_ctx *)fds[fd - FD_WDDM_BASE].ctx;
+      fd_wddm_escape_fn fn = NULL;
+      void *ctx = NULL;
+      int slot = fd_wddm_slot_acquire(fd, &fn, &ctx);
+      if (slot >= 0) {
+         if (fn == fd_wddm_kmt_escape) {
+            held_slot = slot;
+            k = (struct fd_wddm_kmt_ctx *)ctx;
+         } else {
+            fd_wddm_slot_release(slot);
+         }
       }
-      ReleaseSRWLockShared(&fds_lock);
    }
    if (!k) {
       tmp_fd = fd_wddm_open_kmt();
       if (tmp_fd < 0)
          return -1;
-      AcquireSRWLockShared(&fds_lock);
-      if (fds[tmp_fd - FD_WDDM_BASE].refs > 0)
-         k = (struct fd_wddm_kmt_ctx *)fds[tmp_fd - FD_WDDM_BASE].ctx;
-      ReleaseSRWLockShared(&fds_lock);
+      fd_wddm_escape_fn fn = NULL;
+      void *ctx = NULL;
+      int slot = fd_wddm_slot_acquire(tmp_fd, &fn, &ctx);
+      if (slot >= 0) {
+         held_slot = slot;
+         k = (struct fd_wddm_kmt_ctx *)ctx;
+      }
    }
    if (!k || !k->pfnQueryResourceInfo || !k->pfnOpenResource || !k->pfnDestroyAllocation) {
+      if (held_slot >= 0) fd_wddm_slot_release(held_slot);
       if (tmp_fd >= 0) fd_wddm_close(tmp_fd);
       return -1;
    }
@@ -465,6 +1354,7 @@ fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
    qri.hGlobalShare = (D3DKMT_HANDLE)(uintptr_t)hGlobalShare;
    if (!NT_SUCCESS(k->pfnQueryResourceInfo(&qri)) || qri.NumAllocations == 0 ||
        qri.TotalPrivateDriverDataSize < sizeof(struct topazgpu_alloc)) {
+      if (held_slot >= 0) fd_wddm_slot_release(held_slot);
       if (tmp_fd >= 0) fd_wddm_close(tmp_fd);
       return -1;
    }
@@ -513,6 +1403,7 @@ fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
    free(resPriv);
    free(totalPriv);
    free(openInfos);
+   if (held_slot >= 0) fd_wddm_slot_release(held_slot);
    if (tmp_fd >= 0) fd_wddm_close(tmp_fd);
    return rc;
 }
@@ -520,24 +1411,53 @@ fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
 void
 fd_wddm_detach(void *ctx)
 {
+   int detached[FD_WDDM_MAX];
+   int count = 0;
+
    AcquireSRWLockExclusive(&fds_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
-      if (fds[i].refs > 0 && fds[i].ctx == ctx) {
-         fds[i].refs = 0;
-         fds[i].escape = NULL;
+      if (!fds[i].closing && fds[i].escape && fds[i].ctx == ctx &&
+          InterlockedCompareExchange(&fds[i].refs, 0, 0) > 0) {
+         fds[i].open_refs = 0;
+         fds[i].closing = true;
          fds[i].cleanup = NULL;
-         fds[i].ctx = NULL;
-         AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
-         uint32_t *sz = fds[i].bo_size_kb;
-         uint8_t *mv = fds[i].bo_madv_sent;
-         fds[i].bo_size_kb = NULL;
-         fds[i].bo_madv_sent = NULL;
-         ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
-         free(sz);
-         free(mv);
+         detached[count++] = i;
       }
    }
    ReleaseSRWLockExclusive(&fds_lock);
+
+   for (int k = 0; k < count; k++)
+      fd_wddm_slot_release(detached[k]);
+}
+
+int
+fd_wddm_ref(int fd)
+{
+   unsigned i = (unsigned)fd - FD_WDDM_BASE;
+   int result = -1;
+   AcquireSRWLockExclusive(&fds_lock);
+   if (i < FD_WDDM_MAX && !fds[i].closing && fds[i].open_refs > 0 && fds[i].open_refs < INT_MAX) {
+      fds[i].open_refs++;
+      result = fd;
+   }
+   ReleaseSRWLockExclusive(&fds_lock);
+   return result;
+}
+
+int
+fd_wddm_get_luid(int fd, unsigned long *low, long *high)
+{
+   unsigned i = (unsigned)fd - FD_WDDM_BASE;
+   int result = -1;
+   AcquireSRWLockShared(&fds_lock);
+   if (i < FD_WDDM_MAX && !fds[i].closing && fds[i].open_refs > 0 && fds[i].escape == fd_wddm_kmt_escape) {
+      struct fd_wddm_kmt_ctx *k = fds[i].ctx;
+      *low = k->luid.LowPart;
+      *high = k->luid.HighPart;
+      result = 0;
+   }
+   ReleaseSRWLockShared(&fds_lock);
+   return result;
 }
 
 int
@@ -547,77 +1467,149 @@ fd_wddm_close(int fd)
    if (i < 0 || i >= FD_WDDM_MAX)
       return _close(fd);
 
-   fd_wddm_cleanup_fn cleanup = NULL;
-   void *ctx = NULL;
-   uint32_t *sz = NULL;
-   uint8_t *mv = NULL;
-
+   bool last_open = false;
    AcquireSRWLockExclusive(&fds_lock);
-   if (fds[i].refs <= 0) {
+   if (fds[i].closing || !fds[i].escape || fds[i].open_refs <= 0) {
       ReleaseSRWLockExclusive(&fds_lock);
       return -1;
    }
-   if (--fds[i].refs == 0) {
-      cleanup = fds[i].cleanup;
-      ctx = fds[i].ctx;
-      fds[i].escape = NULL;
-      fds[i].cleanup = NULL;
-      fds[i].ctx = NULL;
-      AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
-      sz = fds[i].bo_size_kb;
-      mv = fds[i].bo_madv_sent;
-      fds[i].bo_size_kb = NULL;
-      fds[i].bo_madv_sent = NULL;
-      ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
+   if (--fds[i].open_refs == 0) {
+      fds[i].closing = true;
+      last_open = true;
    }
    ReleaseSRWLockExclusive(&fds_lock);
 
-   free(sz);
-   free(mv);
-   if (cleanup)
-      cleanup(ctx);
+   if (last_open)
+      fd_wddm_slot_release(i);
    return 0;
 }
 
-/* Optional escape telemetry (TOPAZ_ESCLOG=1) */
-static unsigned esc_count[256];
+/* A Vulkan producer may acquire the next image at the start of a frame. */
+unsigned
+fd_wddm_wsi_buffer_count(void)
+{
+   const char *n = getenv("TOPAZ_WSI_BUFFERS");
+   return n && n[0] >= '4' && n[0] <= '8' && !n[1] ? (unsigned)(n[0] - '0') : 6u;
+}
+
+/* Native WGL has fixed-size per-slot arrays. */
+unsigned
+fd_wddm_scanout_count(void)
+{
+   unsigned count = fd_wddm_wsi_buffer_count();
+   return count < FD_WDDM_SCANOUT_SLOTS ? count : FD_WDDM_SCANOUT_SLOTS;
+}
+
+/* TOPAZ_ESCLOG=1. Record elapsed time outside the statistics lock. Keep
+ * vendor opcodes distinct from DRM ioctls with the same low byte. */
+struct wddm_stats {
+   unsigned count;
+   int64_t ticks, peak;
+};
+
+static struct wddm_stats ops[256 + 8], stages[FD_WDDM_STAGE_COUNT];
+static uint64_t submit_bos, submit_cmds, submit_in, submit_out;
 static ULONGLONG esc_t0;
 static int esc_log = -1;
-static unsigned esc_new_sz[8][4];
+static SRWLOCK esc_stats_lock = SRWLOCK_INIT;
 
-static void
-esc_stats_new(const void *data)
+int64_t
+fd_wddm_trace_begin(void)
 {
-   const struct drm_msm_gem_new *r = (const struct drm_msm_gem_new *)data;
-   unsigned c = r->size <= 4096 ? 0 : r->size <= 16384 ? 1 : r->size <= 65536 ? 2 : r->size <= 262144 ? 3 :
-                r->size <= 1048576 ? 4 : r->size <= 4194304 ? 5 : r->size <= 16777216 ? 6 : 7;
-   unsigned f = (r->flags & MSM_BO_CACHED_COHERENT) ? 1 : (r->flags & MSM_BO_CACHED) ? 2 : (r->flags & MSM_BO_UNCACHED) ? 3 : 0;
-   esc_new_sz[c][f]++;
+   int enabled = __atomic_load_n(&esc_log, __ATOMIC_RELAXED);
+   if (enabled < 0) {
+      const char *e = getenv("TOPAZ_ESCLOG");
+      enabled = e && e[0] == '1';
+      __atomic_store_n(&esc_log, enabled, __ATOMIC_RELAXED);
+   }
+   LARGE_INTEGER t;
+   return enabled && QueryPerformanceCounter(&t) ? t.QuadPart : 0;
 }
 
 static void
-esc_stats(unsigned nr)
+record_time(struct wddm_stats *stats, int64_t elapsed)
 {
-   if (esc_log < 0) {
-      const char *e = getenv("TOPAZ_ESCLOG");
-      esc_log = e && e[0] == '1';
-   }
-   if (!esc_log)
+   stats->count++;
+   stats->ticks += elapsed;
+   if (elapsed > stats->peak)
+      stats->peak = elapsed;
+}
+
+void
+fd_wddm_trace_end(enum fd_wddm_stage stage, int64_t start)
+{
+   LARGE_INTEGER end;
+   if (!start || !QueryPerformanceCounter(&end))
       return;
-   esc_count[nr & 0xff]++;
+   AcquireSRWLockExclusive(&esc_stats_lock);
+   record_time(&stages[stage], end.QuadPart - start);
+   ReleaseSRWLockExclusive(&esc_stats_lock);
+}
+
+static void
+print_time(const struct wddm_stats *stats, double us)
+{
+   fprintf(stderr, "=%u/%.1f/%.1f", stats->count,
+           stats->ticks * us / stats->count, stats->peak * us);
+}
+
+static void
+esc_stats(unsigned nr, const void *data, unsigned size, int64_t start)
+{
+   LARGE_INTEGER end;
+   unsigned op = nr >= 0x1000 ? 256 + nr - 0x1000 : nr;
+   if (op >= sizeof(ops) / sizeof(ops[0]) || !QueryPerformanceCounter(&end))
+      return;
+
+   AcquireSRWLockExclusive(&esc_stats_lock);
+   record_time(&ops[op], end.QuadPart - start);
+   if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT && data &&
+       size >= sizeof(struct drm_msm_gem_submit)) {
+      const struct drm_msm_gem_submit *req = data;
+      submit_bos += req->nr_bos;
+      submit_cmds += req->nr_cmds;
+      submit_in += req->nr_in_syncobjs;
+      submit_out += req->nr_out_syncobjs;
+   }
+
    ULONGLONG now = GetTickCount64();
    if (!esc_t0)
       esc_t0 = now;
    if (now - esc_t0 >= 1000) {
-      fprintf(stderr, "ESC/s:");
-      for (unsigned i = 0; i < 256; i++)
-         if (esc_count[i])
-            fprintf(stderr, " %02x=%u", i, esc_count[i]);
+      static const char *const names[] = {
+         "full", "producer", "present", "tearing", "telem", "flush",
+         "gmem", "sysmem", "nondraw", "ubwc0", "scanout0",
+         "glthread", "client", "acquire", "tu_submit", "retry",
+      };
+      _Static_assert(sizeof(names) / sizeof(names[0]) == FD_WDDM_STAGE_COUNT, "stage names");
+      LARGE_INTEGER freq;
+      QueryPerformanceFrequency(&freq);
+      double us = 1e6 / freq.QuadPart;
+      fprintf(stderr, "ESC %llums count/avg_us/max_us", (unsigned long long)(now - esc_t0));
+      for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+         if (ops[i].count) {
+            fprintf(stderr, " %02x", i < 256 ? i : i - 256 + 0x1000);
+            print_time(&ops[i], us);
+         }
+      }
+      for (unsigned i = 0; i < FD_WDDM_STAGE_COUNT; i++) {
+         if (stages[i].count) {
+            fprintf(stderr, " %s", names[i]);
+            print_time(&stages[i], us);
+         }
+      }
+      unsigned n = ops[DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT].count;
+      if (n)
+         fprintf(stderr, " avg_bos/cmds/in/out=%.1f/%.1f/%.2f/%.2f",
+                 (double)submit_bos / n, (double)submit_cmds / n,
+                 (double)submit_in / n, (double)submit_out / n);
       fprintf(stderr, "\n");
-      memset(esc_new_sz, 0, sizeof(esc_new_sz));
-      memset(esc_count, 0, sizeof(esc_count));
+      submit_bos = submit_cmds = submit_in = submit_out = 0;
+      memset(ops, 0, sizeof(ops));
+      memset(stages, 0, sizeof(stages));
       esc_t0 = now;
    }
+   ReleaseSRWLockExclusive(&esc_stats_lock);
 }
 
 /* Standard WDDM process GPU scheduling priority -> Linux drm/msm 4-ring priority
@@ -676,12 +1668,97 @@ fd_wddm_map_default_submitqueue_prio(uint32_t requested_prio)
 static int
 esc(int fd, unsigned nr, void *data, unsigned size)
 {
-   int i = fd - FD_WDDM_BASE;
-   if (i < 0 || i >= FD_WDDM_MAX || size > TOPAZGPU_ESC_MAX_DATA)
+   if (size > TOPAZGPU_ESC_MAX_DATA)
       return -EINVAL;
+
+   fd_wddm_escape_fn fn = NULL;
+   void *ctx = NULL;
+   int i = fd_wddm_slot_acquire(fd, &fn, &ctx);
+   if (i < 0)
+      return (fd < FD_WDDM_BASE || fd >= FD_WDDM_BASE + FD_WDDM_MAX) ? -EINVAL : -EBADF;
+
+   /* WDDM 2.7 VidMm BO intercept for GEM_NEW (demand-zero pageable dxgmms2 allocation) */
+   if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW && fn == fd_wddm_kmt_escape &&
+       size >= sizeof(struct drm_msm_gem_new) && data) {
+      struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+      int vrc = fd_wddm_vidmm_gem_new(i, k, (struct drm_msm_gem_new *)data);
+      if (vrc <= 0) {
+         fd_wddm_slot_release(i);
+         return vrc;
+      }
+   }
+
+   /* Private allocations have no KMT residency handle in the importer. */
+   if (nr == TOPAZGPU_NR_GEM_FLINK && fn == fd_wddm_kmt_escape &&
+       size >= sizeof(struct drm_gem_flink) && data) {
+      struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+      const struct drm_gem_flink *fl = (const struct drm_gem_flink *)data;
+      if (k->vidmmReady && fl->handle > 0u && fl->handle < FD_WDDM_HANDLE_MAX) {
+         AcquireSRWLockShared(&k->residencyLock);
+         struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, fl->handle, false);
+         bool private_bo = vb && vb->hAlloc;
+         ReleaseSRWLockShared(&k->residencyLock);
+         if (private_bo) {
+            fd_wddm_slot_release(i);
+            return -EINVAL;
+         }
+      }
+   }
+
+   /* WDDM 2.7 VidMm BO intercept for DRM_MSM_VM_BIND: pin & make resident any sparse-mapped BO */
+   if (nr == DRM_COMMAND_BASE + DRM_MSM_VM_BIND && fn == fd_wddm_kmt_escape &&
+       size >= sizeof(struct fd_wddm_vm_bind_wire) && data) {
+      struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+      const struct fd_wddm_vm_bind_wire *vb_req = (const struct fd_wddm_vm_bind_wire *)data;
+      if (k->vidmmReady && vb_req->nr_ops > 0u && vb_req->ops != 0ULL) {
+         const struct fd_wddm_vm_bind_op_wire *ops_arr =
+            (const struct fd_wddm_vm_bind_op_wire *)(uintptr_t)vb_req->ops;
+         AcquireSRWLockExclusive(&k->residencyLock);
+         for (uint32_t oi = 0u; oi < vb_req->nr_ops; oi++) {
+            if (ops_arr[oi].op == FD_WDDM_VM_BIND_OP_MAP && ops_arr[oi].handle > 0u) {
+               struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, ops_arr[oi].handle, false);
+               if (vb && vb->hAlloc) {
+                  if (!fd_wddm_vidmm_make_resident_one_locked(k, vb, false)) {
+                     ReleaseSRWLockExclusive(&k->residencyLock);
+                     fd_wddm_slot_release(i);
+                     return -ENOMEM;
+                  }
+                  vb->pinned = 1u;
+               }
+            }
+         }
+         ReleaseSRWLockExclusive(&k->residencyLock);
+      }
+   }
 
    if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_MADVISE && size >= sizeof(struct drm_msm_gem_madvise)) {
       struct drm_msm_gem_madvise *ma = (struct drm_msm_gem_madvise *)data;
+      if (fn == fd_wddm_kmt_escape && ((struct fd_wddm_kmt_ctx *)ctx)->vidmmReady &&
+          ma->handle > 0u && ma->handle < FD_WDDM_HANDLE_MAX) {
+         struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+         bool is_vidmm = false;
+         AcquireSRWLockExclusive(&k->residencyLock);
+         struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, ma->handle, false);
+         if (vb && vb->hAlloc) {
+            is_vidmm = true;
+            if (ma->madv == MSM_MADV_DONTNEED && vb->resident && !vb->pinned && vb->lockCount == 0u) {
+               D3DKMT_HANDLE ha = vb->hAlloc;
+               A740_D3DKMT_EVICT ev;
+               memset(&ev, 0, sizeof(ev));
+               ev.hDevice = k->hDevice;
+               ev.NumAllocations = 1u;
+               ev.AllocationList = &ha;
+               if (NT_SUCCESS(k->pfnEvict(&ev)))
+                  vb->resident = 0u;
+            }
+         }
+         ReleaseSRWLockExclusive(&k->residencyLock);
+         if (is_vidmm) {
+            ma->retained = 1;
+            fd_wddm_slot_release(i);
+            return 0;
+         }
+      }
       if (ma->handle < FD_WDDM_HANDLE_MAX) {
          bool bypass = false;
          AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
@@ -702,25 +1779,40 @@ esc(int fd, unsigned nr, void *data, unsigned size)
          ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
          if (bypass) {
             ma->retained = 1;
+            fd_wddm_slot_release(i);
             return 0;
          }
       }
    }
 
-   esc_stats(nr);
-   if (esc_log > 0 && nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW)
-      esc_stats_new(data);
-
-   fd_wddm_escape_fn fn = NULL;
-   void *ctx = NULL;
-   AcquireSRWLockShared(&fds_lock);
-   if (fds[i].refs > 0) {
-      fn = fds[i].escape;
-      ctx = fds[i].ctx;
+   /* TopazGpu GemInfo(GET_OFFSET) returns handle << PAGE_SHIFT and
+    * Mmap validates the handle, backing and purge state again. For a known
+    * live KMT BO skip the redundant ioctl after confirming the convention
+    * once on this device. Other transports still use the driver's token. */
+   int *offset_mode = NULL;
+   uint64_t page_offset = 0;
+   if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_INFO && fn == fd_wddm_kmt_escape &&
+       size == sizeof(struct drm_msm_gem_info) && data) {
+      struct drm_msm_gem_info *info = data;
+      if (info->info == MSM_INFO_GET_OFFSET && info->handle &&
+          info->handle < FD_WDDM_HANDLE_MAX && !info->len) {
+         AcquireSRWLockShared(&fds[i].bo_meta_lock);
+         bool live = fds[i].bo_size_kb && fds[i].bo_size_kb[info->handle];
+         ReleaseSRWLockShared(&fds[i].bo_meta_lock);
+         if (live) {
+            int *mode = &((struct fd_wddm_kmt_ctx *)ctx)->page_offsets;
+            int current = __atomic_load_n(mode, __ATOMIC_RELAXED);
+            page_offset = (uint64_t)info->handle << 12;
+            if (current > 0) {
+               info->value = page_offset;
+               fd_wddm_slot_release(i);
+               return 0;
+            }
+            if (!current)
+               offset_mode = mode;
+         }
+      }
    }
-   ReleaseSRWLockShared(&fds_lock);
-   if (!fn)
-      return -EBADF;
 
    /* Stack-allocated 8-byte aligned escape packet (1040 B) eliminates UCRT heap lock
     * + calloc/free churn across concurrent DXVK/Turnip worker threads on every DRM ioctl.
@@ -741,13 +1833,120 @@ esc(int fd, unsigned nr, void *data, unsigned size)
       sq_pkt->prio = fd_wddm_map_default_submitqueue_prio(sq_pkt->prio);
    }
 
-   int ret = fn(ctx, &pkt.e, sizeof(pkt.e));
+   /* WDDM 2.7 VidMm BO intercept for GEM_CLOSE: unlock, evict, free GPU VA, close GEM owner, destroy WDDM alloc */
+   D3DKMT_HANDLE vidmm_close_alloc = 0;
+   if (nr == TOPAZGPU_NR_GEM_CLOSE && fn == fd_wddm_kmt_escape &&
+       size >= sizeof(struct drm_gem_close) && data) {
+      struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+      const struct drm_gem_close *gc = (const struct drm_gem_close *)data;
+      if (k->vidmmReady && gc->handle > 0u && gc->handle < FD_WDDM_HANDLE_MAX) {
+         AcquireSRWLockExclusive(&k->residencyLock);
+         struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, gc->handle, false);
+         if (vb && vb->hAlloc) {
+            vidmm_close_alloc = vb->hAlloc;
+            uint64_t gpuVa = vb->gpuVa;
+            uint64_t boSz = vb->size;
+            void *lockPtr = vb->lockPtr;
+            uint8_t wasRes = vb->resident;
+            memset(vb, 0, sizeof(*vb));
+            if (lockPtr) {
+               fd_wddm_lock_table_remove(lockPtr, fd, gc->handle);
+               A740_D3DKMT_UNLOCK2 ul = { k->hDevice, vidmm_close_alloc };
+               (void)k->pfnUnlock2(&ul);
+            }
+            if (wasRes) {
+               A740_D3DKMT_EVICT ev;
+               memset(&ev, 0, sizeof(ev));
+               ev.hDevice = k->hDevice;
+               ev.NumAllocations = 1u;
+               ev.AllocationList = &vidmm_close_alloc;
+               (void)k->pfnEvict(&ev);
+            }
+            if (gpuVa) {
+               A740_D3DKMT_FREEGPUVIRTUALADDRESS fg = { k->hAdapter, gpuVa, boSz };
+               (void)k->pfnFreeGpuVa(&fg);
+            }
+         }
+         ReleaseSRWLockExclusive(&k->residencyLock);
+      }
+   }
+
+   int64_t start = fd_wddm_trace_begin();
+   int ret = 0;
+   if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT && fn == fd_wddm_kmt_escape &&
+       ((struct fd_wddm_kmt_ctx *)ctx)->vidmmReady &&
+       size >= sizeof(struct drm_msm_gem_submit) && data) {
+      struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+      const struct drm_msm_gem_submit *sub = (const struct drm_msm_gem_submit *)data;
+      const struct drm_msm_gem_submit_bo *bos =
+         (sub->nr_bos > 0u && sub->bos != 0ULL)
+         ? (const struct drm_msm_gem_submit_bo *)(uintptr_t)sub->bos : NULL;
+      for (int attempt = 0; attempt < 3; attempt++) {
+         bool need_res = false;
+         uint64_t now_ms = GetTickCount64();
+         AcquireSRWLockShared(&k->residencyLock);
+         if (bos) {
+            for (uint32_t bi = 0u; bi < sub->nr_bos; bi++) {
+               struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, bos[bi].handle, false);
+               if (vb && vb->hAlloc) {
+                  __atomic_store_n(&vb->lastUsedMs, now_ms, __ATOMIC_RELAXED);
+                  if (!vb->resident) {
+                     need_res = true;
+                     break;
+                  }
+               }
+            }
+         }
+         /* Keep the lock through the escape. Downgrading via release and
+          * reacquire lets a trim evict the just-resident batch. */
+         bool exclusive = need_res || attempt > 0;
+         if (exclusive) {
+            ReleaseSRWLockShared(&k->residencyLock);
+            AcquireSRWLockExclusive(&k->residencyLock);
+            bool ok = fd_wddm_vidmm_make_resident_submit_locked(k, bos, sub->nr_bos, attempt > 0);
+            if (!ok) {
+               ReleaseSRWLockExclusive(&k->residencyLock);
+               ret = 0;
+               pkt.e.ret = -ENOMEM;
+               break;
+            }
+         }
+         pkt.e.ret = 0;
+         ret = fn(ctx, &pkt.e, sizeof(pkt.e));
+         if (exclusive)
+            ReleaseSRWLockExclusive(&k->residencyLock);
+         else
+            ReleaseSRWLockShared(&k->residencyLock);
+         if (ret == 0 && pkt.e.ret == -11 /* -EAGAIN: OS-evicted VidMm BO */ && attempt < 2) {
+            if (size && data)
+               memcpy(pkt.e.data, data, size);
+            continue;
+         }
+         break;
+      }
+   } else {
+      ret = fn(ctx, &pkt.e, sizeof(pkt.e));
+   }
+   if (vidmm_close_alloc != 0) {
+      struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+      A740_D3DKMT_DESTROYALLOCATION2 da;
+      memset(&da, 0, sizeof(da));
+      da.hDevice = k->hDevice;
+      da.phAllocationList = &vidmm_close_alloc;
+      da.AllocationCount = 1u;
+      (void)k->pfnDestroyAllocation2(&da);
+   }
+   if (start)
+      esc_stats(nr, data, size, start);
    if (ret == 0) {
       ret = pkt.e.ret;
       if (size && data)
          memcpy(data, pkt.e.data, size);
       if (ret == 0) {
-         if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW && size >= sizeof(struct drm_msm_gem_new)) {
+         if (offset_mode) {
+            struct drm_msm_gem_info *info = data;
+            __atomic_store_n(offset_mode, info->value == page_offset ? 1 : -1, __ATOMIC_RELAXED);
+         } else if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW && size >= sizeof(struct drm_msm_gem_new)) {
             const struct drm_msm_gem_new *gn = (const struct drm_msm_gem_new *)data;
             if (gn->handle < FD_WDDM_HANDLE_MAX) {
                AcquireSRWLockExclusive(&fds[i].bo_meta_lock);
@@ -790,6 +1989,7 @@ esc(int fd, unsigned nr, void *data, unsigned size)
    } else {
       ret = -EIO;
    }
+   fd_wddm_slot_release(i);
    return ret;
 }
 
@@ -845,6 +2045,150 @@ drmGetVersion(int fd)
 }
 
 void drmFreeVersion(drmVersionPtr v) { free(v); }
+
+int
+fd_wddm_get_mem_stats(int fd, unsigned long long *out_bo_bytes,
+                      unsigned long long *out_dontneed_bytes,
+                      unsigned long long *out_max_bo_bytes)
+{
+   struct topazgpu_mem_stats ms;
+   memset(&ms, 0, sizeof(ms));
+   int ret = esc(fd, TOPAZGPU_NR_GET_MEM_STATS, &ms, sizeof(ms));
+   if (ret != 0)
+      return ret;
+   if (out_bo_bytes)
+      *out_bo_bytes = ms.bo_bytes;
+   if (out_dontneed_bytes)
+      *out_dontneed_bytes = ms.dontneed_bytes;
+   if (out_max_bo_bytes)
+      *out_max_bo_bytes = ms.max_bo_bytes;
+   return 0;
+}
+
+static int
+fd_wddm_pick_escape_fd(int fd, int *out_tmp_fd)
+{
+   *out_tmp_fd = -1;
+   if (fd >= 0)
+      return fd >= FD_WDDM_BASE && fd < FD_WDDM_BASE + FD_WDDM_MAX ? fd : -1;
+   int chosen = -1;
+   AcquireSRWLockShared(&fds_lock);
+   for (int i = 0; i < FD_WDDM_MAX; i++) {
+      if (!fds[i].closing && fds[i].escape != NULL &&
+          InterlockedCompareExchange(&fds[i].refs, 0, 0) > 0) {
+         chosen = FD_WDDM_BASE + i;
+         break;
+      }
+   }
+   ReleaseSRWLockShared(&fds_lock);
+   if (chosen >= 0)
+      return chosen;
+   int tmp = fd_wddm_open_kmt();
+   if (tmp >= 0)
+      *out_tmp_fd = tmp;
+   return tmp;
+}
+
+void
+fd_wddm_set_scanout_hint(int fd, int enable)
+{
+   tls_scanout_hint = enable ? 1 : 0;
+   int tmp_fd = -1;
+   int use_fd = fd_wddm_pick_escape_fd(fd, &tmp_fd);
+   if (use_fd < 0)
+      return;
+   unsigned en = enable ? 1u : 0u;
+   (void)esc(use_fd, TOPAZGPU_NR_SCANOUT_HINT, &en, (unsigned)sizeof(en));
+   if (tmp_fd >= 0)
+      fd_wddm_close(tmp_fd);
+}
+
+_Static_assert(sizeof(struct topazgpu_wait_scanout_idle_v2) == 32, "scanout v2 wire size");
+_Static_assert(offsetof(struct topazgpu_wait_scanout_idle_v2, present_serial) == 24,
+               "scanout v2 serial offset");
+
+static int
+scanout_v2_escape(int fd, struct topazgpu_wait_scanout_idle_v2 *req)
+{
+   volatile LONG *cap = &fds[fd - FD_WDDM_BASE].scanout_v2;
+   if (InterlockedCompareExchange(cap, 0, 0) < 0)
+      return -ENOSYS;
+
+   int ret = esc(fd, TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2, req, sizeof(*req));
+   /* esc returns Linux errno values (ENOSYS is 38, versus UCRT's 40).
+    * A zero-handle probe may itself be rejected by a supporting KMD. */
+   if (ret == -38 || ret == -ENOSYS || (ret == -EINVAL && req->handle)) {
+      InterlockedExchange(cap, -1);
+      return -ENOSYS;
+   }
+   if (!ret) {
+      if (req->result > TOPAZGPU_SCANOUT_DEVICE_LOST)
+         return -EIO;
+      InterlockedExchange(cap, 1);
+   }
+   return ret;
+}
+
+int
+fd_wddm_has_scanout_v2(int fd)
+{
+   int tmp, use_fd = fd_wddm_pick_escape_fd(fd, &tmp);
+   if (use_fd < 0)
+      return 0;
+   LONG cap = InterlockedCompareExchange(&fds[use_fd - FD_WDDM_BASE].scanout_v2, 0, 0);
+   if (!cap) {
+      struct topazgpu_wait_scanout_idle_v2 probe = {
+         .flags = TOPAZGPU_SCANOUT_F_POLL_ONLY, .result = UINT32_MAX,
+      };
+      cap = scanout_v2_escape(use_fd, &probe) == 0;
+   }
+   if (tmp >= 0)
+      fd_wddm_close(tmp);
+   return cap > 0;
+}
+
+int
+fd_wddm_wait_scanout_idle_v2(int fd, uint32_t handle, uint32_t timeout_ms,
+                             uint32_t flags, uint64_t present_serial,
+                             uint32_t *out_result)
+{
+   if (!out_result)
+      return -EINVAL;
+   *out_result = TOPAZGPU_SCANOUT_DEVICE_LOST;
+   if (!handle || (flags & ~TOPAZGPU_SCANOUT_F_POLL_ONLY))
+      return -EINVAL;
+   int tmp, use_fd = fd_wddm_pick_escape_fd(fd, &tmp);
+   if (use_fd < 0)
+      return -EBADF;
+   struct topazgpu_wait_scanout_idle_v2 req = {
+      .handle = handle, .timeout_ms = timeout_ms, .flags = flags,
+      .result = UINT32_MAX, .present_serial = present_serial,
+   };
+   int ret = scanout_v2_escape(use_fd, &req);
+   if (ret == -ENOSYS) {
+      /* V1 treats timeout_ms == 0 as a blocking default wait. */
+      if (flags & TOPAZGPU_SCANOUT_F_POLL_ONLY) {
+         req.result = TOPAZGPU_SCANOUT_BUSY;
+         ret = 0;
+      } else {
+         struct { uint32_t handle, timeout_ms; } v1 = { handle, timeout_ms };
+         ret = esc(use_fd, TOPAZGPU_NR_WAIT_SCANOUT_IDLE, &v1, sizeof(v1));
+         req.result = TOPAZGPU_SCANOUT_RETIRED;
+      }
+   }
+   if (!ret)
+      *out_result = req.result;
+   if (tmp >= 0)
+      fd_wddm_close(tmp);
+   return ret;
+}
+
+void
+fd_wddm_wait_scanout_idle(int fd, unsigned bo, unsigned timeout_ms)
+{
+   uint32_t result;
+   (void)fd_wddm_wait_scanout_idle_v2(fd, bo, timeout_ms, 0, 0, &result);
+}
 
 int
 drmGetCap(int fd, uint64_t capability, uint64_t *value)
@@ -924,6 +2268,29 @@ drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
    return ret;
 }
 
+int fd_wddm_clock_gettime(int clk, struct timespec *ts);
+
+/* SyncobjWaitArray limits a single escape to 5 s, including INT64_MAX.
+ * Keep the original absolute QPC deadline across slices. Only syncobj
+ * -ETIME is a slice expiry. MSM WAIT_FENCE and CPU_PREP have separate
+ * hang recovery and their errors must be returned to the caller. */
+static int
+syncobj_wait_ioctl(int fd, unsigned long request, void *args, int64_t deadline)
+{
+   for (;;) {
+      int ret = drmIoctl(fd, request, args);
+      if (!ret || errno != ETIME || deadline <= 0)
+         return ret;
+
+      struct timespec now;
+      fd_wddm_clock_gettime(CLOCK_MONOTONIC, &now);
+      if (now.tv_sec * INT64_C(1000000000) + now.tv_nsec >= deadline) {
+         errno = ETIME;
+         return -1;
+      }
+   }
+}
+
 int
 drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
                int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled)
@@ -934,7 +2301,7 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
    args.timeout_nsec = timeout_nsec;
    args.count_handles = num_handles;
    args.flags = flags;
-   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &args);
+   int ret = syncobj_wait_ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &args, timeout_nsec);
    if (ret == 0 && first_signaled)
       *first_signaled = args.first_signaled;
    return ret;
@@ -979,7 +2346,7 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
    args.timeout_nsec = timeout_nsec;
    args.count_handles = num_handles;
    args.flags = flags;
-   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &args);
+   int ret = syncobj_wait_ioctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &args, timeout_nsec);
    if (ret == 0 && first_signaled)
       *first_signaled = args.first_signaled;
    return ret;
@@ -1082,10 +2449,56 @@ int drmGetNodeTypeFromFd(int fd) { (void)fd; return DRM_NODE_RENDER; }
 void *
 mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset)
 {
-   struct topazgpu_mmap m = { (unsigned long long)offset, length, 0 };
    (void)addr;
    (void)prot;
    (void)flags;
+
+   /* WDDM 2.7 VidMm BO fast path: MakeResident + D3DKMTLock2 (pageable section CPU map!) */
+   if (offset > 0 && ((uint64_t)offset & 4095ULL) == 0ULL) {
+      uint64_t h64 = (uint64_t)offset >> 12;
+      if (h64 > 0ULL && h64 < FD_WDDM_HANDLE_MAX) {
+         fd_wddm_escape_fn fn = NULL;
+         void *ctx = NULL;
+         int slot = fd_wddm_slot_acquire(fd, &fn, &ctx);
+         if (slot >= 0) {
+            if (fn == fd_wddm_kmt_escape && ((struct fd_wddm_kmt_ctx *)ctx)->vidmmReady) {
+               struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+               void *mapped = NULL;
+               bool is_vidmm = false;
+               AcquireSRWLockExclusive(&k->residencyLock);
+               struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, (uint32_t)h64, false);
+               if (vb && vb->hAlloc) {
+                  is_vidmm = true;
+                  if (vb->lockPtr) {
+                     vb->lockCount++;
+                     vb->lastUsedMs = GetTickCount64();
+                     mapped = vb->lockPtr;
+                  } else if (fd_wddm_vidmm_make_resident_one_locked(k, vb, false)) {
+                     A740_D3DKMT_LOCK2 lk;
+                     memset(&lk, 0, sizeof(lk));
+                     lk.hDevice = k->hDevice;
+                     lk.hAllocation = vb->hAlloc;
+                     if (NT_SUCCESS(k->pfnLock2(&lk)) && lk.pData != NULL) {
+                        vb->lockPtr = lk.pData;
+                        vb->lockCount = 1u;
+                        vb->lastUsedMs = GetTickCount64();
+                        fd_wddm_lock_table_add(lk.pData, fd, (uint32_t)h64, vb->hAlloc);
+                        mapped = lk.pData;
+                     }
+                  }
+               }
+               ReleaseSRWLockExclusive(&k->residencyLock);
+               if (is_vidmm) {
+                  fd_wddm_slot_release(slot);
+                  return mapped ? mapped : MAP_FAILED;
+               }
+            }
+            fd_wddm_slot_release(slot);
+         }
+      }
+   }
+
+   struct topazgpu_mmap m = { (unsigned long long)offset, length, 0 };
    if (esc(fd, TOPAZGPU_NR_MMAP, &m, sizeof(m)) != 0 || m.addr == 0)
       return MAP_FAILED;
    return (void *)(uintptr_t)m.addr;
@@ -1094,13 +2507,61 @@ mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset)
 int
 munmap(void *addr, size_t length)
 {
+   /* WDDM 2.7 VidMm BO fast path: O(1) lookup -> D3DKMTUnlock2 */
+   if (addr != NULL) {
+      int match_fd = -1;
+      uint32_t match_handle = 0u;
+      unsigned b = fd_wddm_lock_bucket(addr);
+      AcquireSRWLockShared(&g_vidmm_locks_lock);
+      for (struct fd_wddm_lock_entry *e = g_vidmm_locks[b]; e; e = e->next) {
+         if (e->ptr == addr) {
+            match_fd = e->fd;
+            match_handle = e->handle;
+            break;
+         }
+      }
+      ReleaseSRWLockShared(&g_vidmm_locks_lock);
+      if (match_fd >= FD_WDDM_BASE) {
+         fd_wddm_escape_fn fn = NULL;
+         void *ctx = NULL;
+         int slot = fd_wddm_slot_acquire(match_fd, &fn, &ctx);
+         if (slot >= 0) {
+            bool handled = false;
+            if (fn == fd_wddm_kmt_escape) {
+               struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+               AcquireSRWLockExclusive(&k->residencyLock);
+               struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, match_handle, false);
+               if (vb && vb->hAlloc && vb->lockPtr == addr) {
+                  handled = true;
+                  vb->lastUsedMs = GetTickCount64();
+                  if (vb->lockCount > 1u) {
+                     vb->lockCount--;
+                  } else {
+                     D3DKMT_HANDLE ha = vb->hAlloc;
+                     vb->lockPtr = NULL;
+                     vb->lockCount = 0u;
+                     fd_wddm_lock_table_remove(addr, match_fd, match_handle);
+                     A740_D3DKMT_UNLOCK2 ul = { k->hDevice, ha };
+                     (void)k->pfnUnlock2(&ul);
+                  }
+               }
+               ReleaseSRWLockExclusive(&k->residencyLock);
+            }
+            fd_wddm_slot_release(slot);
+            if (handled)
+               return 0;
+         }
+      }
+   }
+
    struct topazgpu_mmap m = { 0, length, (unsigned long long)(uintptr_t)addr };
    int open_fds[FD_WDDM_MAX];
    int n = 0;
 
    AcquireSRWLockShared(&fds_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
-      if (fds[i].refs > 0 && fds[i].escape != NULL)
+      if (!fds[i].closing && fds[i].escape != NULL &&
+          InterlockedCompareExchange(&fds[i].refs, 0, 0) > 0)
          open_fds[n++] = FD_WDDM_BASE + i;
    }
    ReleaseSRWLockShared(&fds_lock);
@@ -1132,19 +2593,23 @@ int fd_wddm_cond_wait(pthread_cond_t *c, pthread_mutex_t *m)
    return SleepConditionVariableSRW((PCONDITION_VARIABLE)c, (PSRWLOCK)m, INFINITE, 0) ? 0 : -1;
 }
 
-int fd_wddm_clock_gettime(int clk, struct timespec *ts);
 int fd_wddm_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts)
 {
    DWORD ms = INFINITE;
    if (ts) {
       struct timespec now;
       fd_wddm_clock_gettime(1, &now);
-      int64_t diff_ns = ((int64_t)ts->tv_sec - (int64_t)now.tv_sec) * 1000000000LL +
-                        ((int64_t)ts->tv_nsec - (int64_t)now.tv_nsec);
-      if (diff_ns <= 0)
+      if (ts->tv_sec < now.tv_sec ||
+          (ts->tv_sec == now.tv_sec && ts->tv_nsec <= now.tv_nsec))
          return ETIMEDOUT;
-      int64_t diff_ms = (diff_ns + 999999LL) / 1000000LL;
-      ms = (diff_ms >= (int64_t)0x7FFFFFFF) ? 0x7FFFFFFFu : (DWORD)diff_ms;
+      uint64_t seconds = ts->tv_sec - now.tv_sec;
+      if (seconds > UINT32_MAX / 1000) {
+         ms = INFINITE - 1;
+      } else {
+         uint64_t ns = seconds * 1000000000ULL + ts->tv_nsec - now.tv_nsec;
+         uint64_t rounded = (ns + 999999) / 1000000;
+         ms = rounded >= INFINITE ? INFINITE - 1 : (DWORD)rounded;
+      }
    }
    if (SleepConditionVariableSRW((PCONDITION_VARIABLE)c, (PSRWLOCK)m, ms, 0))
       return 0;
@@ -1168,11 +2633,14 @@ int fd_wddm_sysinfo(struct sysinfo *si)
 
 int fd_wddm_clock_gettime(int clk, struct timespec *ts)
 {
-   static LARGE_INTEGER freq;
-   LARGE_INTEGER now;
+   static LONGLONG cached_freq;
+   LARGE_INTEGER freq, now;
    (void)clk;
-   if (!freq.QuadPart)
+   freq.QuadPart = __atomic_load_n(&cached_freq, __ATOMIC_RELAXED);
+   if (!freq.QuadPart) {
       QueryPerformanceFrequency(&freq);
+      __atomic_store_n(&cached_freq, freq.QuadPart, __ATOMIC_RELAXED);
+   }
    QueryPerformanceCounter(&now);
    ts->tv_sec = (time_t)(now.QuadPart / freq.QuadPart);
    ts->tv_nsec = (long)((now.QuadPart % freq.QuadPart) * 1000000000ll / freq.QuadPart);
