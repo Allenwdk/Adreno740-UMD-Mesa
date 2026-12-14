@@ -73,6 +73,8 @@ Run `python3 tests/test_fd740_waits.py /tmp/mesa27-fd` after applying both overl
 
 Turnip and Zink queue one executing and one pending non-FIFO present. MAILBOX keeps DXGI order with `Present(0, 0)`. Set `TOPAZ_WSI_ASYNC_DEPTH=1` for a single outstanding job or `TOPAZ_WSI_SYNC_PRESENT=1` for synchronous presentation. V2 scanout waits use escape `0x1007`. Older KMDs provide only best-effort V1 retirement, so finite Vulkan acquires isolate blocking legacy waits on a worker.
 
+Once the asynchronous presenter has waited for a private binary fence and rechecked the DXGI slot, it publishes the image handle, syncobj and serial to the KMD with escape `0x1009`. This lets DWM read the completed image while the producer renders later frames. Unsupported kernels keep their existing waits. Run `python3 tests/test_wsi_handoff.py /tmp/mesa27-fd` with a C++20 compiler to check the presenter and its fallback paths.
+
 Turnip and Zink default to a six-image minimum for IMMEDIATE and MAILBOX. Native WGL keeps five slots. Set `TOPAZ_WSI_BUFFERS` to 4–8 before launch to change the Vulkan minimum and native count. Native WGL caps the count at five. Larger Vulkan requests still win up to the 16-slot shell limit. Each additional 32-bit scanout image costs roughly 8 MiB at 1080p or 24 MiB at 3048×2032, before alignment.
 
 | Phase 5 control | Behavior |

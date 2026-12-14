@@ -35,6 +35,13 @@
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE 0x1005
 #define TOPAZGPU_NR_GET_MEM_STATS     0x1006    /* struct topazgpu_mem_stats */
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
+#define TOPAZGPU_NR_WSI_PRESENT_READY       0x1009
+
+struct topazgpu_wsi_present_ready {
+   unsigned int handle;
+   unsigned int syncobj;
+   unsigned long long present_serial;
+};
 
 #define TOPAZGPU_SCANOUT_RETIRED            0u
 #define TOPAZGPU_SCANOUT_BUSY               1u

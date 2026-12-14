@@ -25,8 +25,7 @@ def main() -> None:
     turnip = section(tu.split("msm_flags |= MSM_BO_GPU_READONLY;", 1)[1],
                      "#ifdef FD_WDDM", "   uint32_t gem_handle;")
     allocate = section(tu, "   uint32_t gem_handle;\n#ifdef FD_WDDM", "   if (ret) {")
-    hints = section(drm, "void\nfd_wddm_set_no_vidmm_hint(",
-                    "_Static_assert(sizeof(struct topazgpu_wait_scanout_idle_v2)")
+    hints = section(drm, "void\nfd_wddm_set_no_vidmm_hint(", "\n}\n") + "\n}\n"
     freedreno = section(bo, "   if (flags & FD_BO_SCANOUT)", "   if (flags & FD_BO_GPUREADONLY)")
     policy = section(drm, "   if (!k || !k->vidmmReady || !gn)", "   uint64_t aligned =")
     source = HARNESS.replace("/* Turnip */", turnip).replace("/* Freedreno */", freedreno)

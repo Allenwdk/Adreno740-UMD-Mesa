@@ -2143,6 +2143,22 @@ fd_wddm_set_no_vidmm_hint(int enable)
    }
 }
 
+_Static_assert(sizeof(struct topazgpu_wsi_present_ready) == 16, "WSI ready wire size");
+
+int
+fd_wddm_wsi_present_ready(int fd, uint32_t handle, uint32_t syncobj,
+                          uint64_t present_serial)
+{
+   /* Keep the exact device that owns the GEM handle and binary syncobj.
+    * Unlike a scanout poll this escape must carry hDevice. */
+   struct topazgpu_wsi_present_ready req = {
+      .handle = handle, .syncobj = syncobj, .present_serial = present_serial,
+   };
+   int ret = esc(fd, TOPAZGPU_NR_WSI_PRESENT_READY, &req, sizeof(req));
+   /* Linux -ENOSYS leaves the kernel's conservative producer wait intact. */
+   return ret == -38 ? 0 : ret;
+}
+
 _Static_assert(sizeof(struct topazgpu_wait_scanout_idle_v2) == 32, "scanout v2 wire size");
 _Static_assert(offsetof(struct topazgpu_wait_scanout_idle_v2, present_serial) == 24,
                "scanout v2 serial offset");

@@ -1536,6 +1536,7 @@ wsi_wddm_take_binary(struct vk_device *dev, VkSemaphore semaphore,
         "#include \"util/os_time.h\"\n"
         "#include \"vk_device.h\"\n"
         "#include \"vk_fence.h\"\n"
+        "#include \"vk_drm_syncobj.h\"\n"
         "#include \"vk_sync.h\"\n"
         """#include "topazgpu_escape.h"
 #define A740_WSI_SHELL_MAX_BUFFERS 16u
@@ -1894,6 +1895,15 @@ wsi_win32_d3d11_present_exec(wsi_win32_swapchain *chain, const a740_present &job
    }
    if (wsi_win32_current_slot(chain) != job.image_index)
       return VK_ERROR_OUT_OF_DATE_KHR;
+
+   // A different image may already be rendering on this device. Publish
+   // the completed job while it still owns this exact binary payload.
+   if (d.async_init && !fifo && !fence->temporary && !fence->permanent.flags) {
+      auto *sync = vk_sync_as_drm_syncobj(&fence->permanent);
+      if (sync && fd_wddm_wsi_present_ready(d.fd, job.gem_bo, sync->syncobj,
+                                            job.present_serial))
+         return vk_device_is_lost(dev) ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR;
+   }
 
    // Ordered MAILBOX uses Present(0, 0). Never skip a DXGI slot.
    UINT flags = job.mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
