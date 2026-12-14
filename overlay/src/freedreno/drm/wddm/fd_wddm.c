@@ -2171,6 +2171,12 @@ scanout_v2_escape(int fd, struct topazgpu_wait_scanout_idle_v2 *req)
       return -ENOSYS;
 
    int ret = esc(fd, TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2, req, sizeof(*req));
+   /* Older V2 kernels reject the optional DXGI evidence. Retain their
+    * physical and consumer checks, including nonblocking poll semantics. */
+   if (ret == -EINVAL && (req->flags & TOPAZGPU_SCANOUT_F_DXGI_REPLACED)) {
+      req->flags &= ~TOPAZGPU_SCANOUT_F_DXGI_REPLACED;
+      ret = esc(fd, TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2, req, sizeof(*req));
+   }
    /* esc returns Linux errno values (ENOSYS is 38, versus UCRT's 40).
     * A zero-handle probe may itself be rejected by a supporting KMD. */
    if (ret == -38 || ret == -ENOSYS || (ret == -EINVAL && req->handle)) {
@@ -2211,7 +2217,8 @@ fd_wddm_wait_scanout_idle_v2(int fd, uint32_t handle, uint32_t timeout_ms,
    if (!out_result)
       return -EINVAL;
    *out_result = TOPAZGPU_SCANOUT_DEVICE_LOST;
-   if (!handle || (flags & ~TOPAZGPU_SCANOUT_F_POLL_ONLY))
+   if (!handle || (flags & ~(TOPAZGPU_SCANOUT_F_POLL_ONLY | TOPAZGPU_SCANOUT_F_DXGI_REPLACED)) ||
+       ((flags & TOPAZGPU_SCANOUT_F_DXGI_REPLACED) && !present_serial))
       return -EINVAL;
    int tmp, use_fd = fd_wddm_pick_escape_fd(fd, &tmp);
    if (use_fd < 0)

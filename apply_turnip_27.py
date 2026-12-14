@@ -1601,6 +1601,8 @@ struct a740_present {
         "      bool async_stop;\n"
         "      int fd;\n"
         "      bool occluded;\n"
+        "      struct { uint64_t serial; UINT id; } history[A740_WSI_SHELL_MAX_BUFFERS];\n"
+        "      UINT last_id, displayed_id;\n"
         "      a740_present jobs[2];\n"
         "      unsigned head, occupied, depth;\n"
         "   } d3d11;\n"
@@ -1767,8 +1769,44 @@ wsi_win32_remaining_ms(uint64_t deadline)
    return now < deadline ? (DWORD)MIN2((deadline - now) / 1000000, 0xfffffffeULL) : 0;
 }
 
+/* Only the presenter calls DXGI. Never hold async_lock across a DXGI
+ * call, or ask the acquiring thread to wait for another Present. */
+static void
+wsi_win32_record_present(wsi_win32_swapchain *chain, const a740_present &job, bool rotated)
+{
+   auto &d = chain->d3d11;
+   if (!d.async_init)
+      return;
+   UINT id = 0;
+   DXGI_FRAME_STATISTICS stats = {};
+   bool valid = rotated && d.sc->GetLastPresentCount(&id) == S_OK && id &&
+                d.sc->GetFrameStatistics(&stats) == S_OK && stats.PresentCount <= id;
+   EnterCriticalSection(&d.async_lock);
+   // A disjoint interval, missing ID, resize or wrap invalidates the old IDs.
+   if (!valid || id != d.last_id + 1 || stats.PresentCount < d.displayed_id)
+      memset(d.history, 0, sizeof(d.history));
+   d.last_id = valid ? id : 0;
+   d.displayed_id = valid ? stats.PresentCount : 0;
+   if (valid)
+      d.history[job.image_index] = {job.present_serial, id};
+   LeaveCriticalSection(&d.async_lock);
+}
+
+static uint32_t
+wsi_win32_reclaim_flags(wsi_win32_swapchain *chain, uint32_t index, uint64_t serial)
+{
+   auto &d = chain->d3d11;
+   if (!d.async_init)
+      return 0;
+   EnterCriticalSection(&d.async_lock);
+   const auto entry = d.history[index];
+   const bool replaced = entry.serial == serial && entry.id && entry.id < d.displayed_id;
+   LeaveCriticalSection(&d.async_lock);
+   return replaced ? TOPAZGPU_SCANOUT_F_DXGI_REPLACED : 0;
+}
+
 static VkResult
-wsi_win32_wait_scanout(wsi_win32_image *image, uint64_t timeout, uint64_t deadline)
+wsi_win32_wait_scanout(wsi_win32_image *image, uint32_t index, uint64_t timeout, uint64_t deadline)
 {
    auto &w = image->wddm;
    if (!w.presented)
@@ -1798,8 +1836,11 @@ wsi_win32_wait_scanout(wsi_win32_image *image, uint64_t timeout, uint64_t deadli
             ms = 25;
          else if (timeout && fd_wddm_has_scanout_v2(fd))
             ms = MIN2(wsi_win32_remaining_ms(deadline), 25u);
-         if (fd_wddm_wait_scanout_idle_v2(fd, w.gem_bo, ms,
-               ms ? 0 : TOPAZGPU_SCANOUT_F_POLL_ONLY, image->base.present_serial, &result))
+         uint32_t flags = wsi_win32_reclaim_flags(image->chain, index, image->base.present_serial);
+         if (!ms)
+            flags |= TOPAZGPU_SCANOUT_F_POLL_ONLY;
+         if (fd_wddm_wait_scanout_idle_v2(fd, w.gem_bo, ms, flags,
+                                          image->base.present_serial, &result))
             return VK_ERROR_DEVICE_LOST;
          if (!ms && result == TOPAZGPU_SCANOUT_BUSY && !fd_wddm_has_scanout_v2(fd)) {
             if (!w.idle_event)
@@ -1923,6 +1964,7 @@ wsi_win32_d3d11_present_exec(wsi_win32_swapchain *chain, const a740_present &job
       return VK_ERROR_OUT_OF_DATE_KHR;
    uint32_t next = (job.image_index + 1) % chain->base.image_count;
    uint32_t actual = wsi_win32_current_slot(chain);
+   wsi_win32_record_present(chain, job, hr == S_OK && !fifo && actual == next);
    if (hr == DXGI_STATUS_OCCLUDED) {
       d.occluded = true;
       if (actual == job.image_index)
@@ -2526,7 +2568,7 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
       auto *image = &chain->images[index];
       ar = wsi_win32_get_status(chain);
       if (ar == VK_SUCCESS)
-         ar = wsi_win32_wait_scanout(image, info->timeout, deadline);
+         ar = wsi_win32_wait_scanout(image, index, info->timeout, deadline);
       if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_ERROR_DEVICE_LOST)
          wsi_win32_set_status(chain, ar);
 """

@@ -50,6 +50,7 @@ struct topazgpu_wsi_present_ready {
 #define TOPAZGPU_SCANOUT_DEVICE_LOST        4u
 
 #define TOPAZGPU_SCANOUT_F_POLL_ONLY        0x1u
+#define TOPAZGPU_SCANOUT_F_DXGI_REPLACED    0x2u
 
 struct topazgpu_wait_scanout_idle_v2 {
     unsigned int handle;
