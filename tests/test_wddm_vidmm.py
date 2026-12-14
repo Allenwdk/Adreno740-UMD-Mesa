@@ -19,20 +19,24 @@ def main() -> None:
     tu = (fd / "vulkan/tu_knl_drm_msm.cc").read_text()
     bo = (fd / "drm/msm/msm_bo.c").read_text()
     drm = (fd / "drm/wddm/fd_wddm.c").read_text()
-    turnip = section(tu, "#ifdef FD_WDDM\n   if (!(flags & TU_BO_ALLOC_SHAREABLE))",
-                     "   uint32_t gem_handle;")
+    device = (fd / "vulkan/tu_device.cc").read_text()
+    exports = section(device, "      if (export_info && (export_info->handleTypes &",
+                      "      const struct wsi_memory_allocate_info *wsi_info")
+    turnip = section(tu.split("msm_flags |= MSM_BO_GPU_READONLY;", 1)[1],
+                     "#ifdef FD_WDDM", "   uint32_t gem_handle;")
     allocate = section(tu, "   uint32_t gem_handle;\n#ifdef FD_WDDM", "   if (ret) {")
     hints = section(drm, "void\nfd_wddm_set_no_vidmm_hint(",
                     "_Static_assert(sizeof(struct topazgpu_wait_scanout_idle_v2)")
     freedreno = section(bo, "   if (flags & FD_BO_SCANOUT)", "   if (flags & FD_BO_GPUREADONLY)")
     policy = section(drm, "   if (!k || !k->vidmmReady || !gn)", "   uint64_t aligned =")
     source = HARNESS.replace("/* Turnip */", turnip).replace("/* Freedreno */", freedreno)
-    source = source.replace("/* policy */", policy)
+    source = source.replace("/* policy */", policy).replace("/* exports */", exports)
     source = source.replace("/* allocate */", allocate).replace("/* hints */", hints)
     with tempfile.TemporaryDirectory() as folder:
         binary = Path(folder) / "vidmm"
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra",
-                        "-Werror", "-x", "c", "-", "-o", binary], input=source, text=True, check=True)
+                        "-I", fd / "drm/wddm", "-Werror", "-x", "c", "-", "-o", binary],
+                       input=source, text=True, check=True)
         subprocess.run([binary], check=True)
 
 
@@ -41,26 +45,47 @@ HARNESS = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "topazgpu_escape.h"
 
 #define FD_WDDM 1
+#define VK_USE_PLATFORM_WIN32_KHR 1
+#define VK_NULL_HANDLE 0
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT 1u
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT 2u
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT 4u
 #define TU_BO_ALLOC_SHAREABLE (1u << 0)
 #define TU_BO_ALLOC_IMPLICIT_SYNC (1u << 1)
+#define TU_BO_ALLOC_EXTERNAL_BUFFER (1u << 8)
 #define FD_BO_SHARED (1u << 4)
 #define FD_BO_SCANOUT (1u << 5)
 #define MSM_BO_NO_SHARE 4u
 #define MSM_BO_SCANOUT 1u
-#define TOPAZGPU_GEM_F_VIDMM_SHELL (1u << 31)
+#define MSM_BO_WC 0x00020000u
+#define MSM_BO_CACHED 0x00010000u
 
 struct kmt { unsigned vidmmReady; uint64_t vidmmMinBytes; };
 struct gem { uint64_t size; uint32_t flags; };
 static _Thread_local int tls_no_vidmm_hint;
 /* hints */
 
-static unsigned turnip(unsigned flags)
+static unsigned export_flags(unsigned types, int buffer)
 {
-    unsigned msm_flags = 0;
+    struct external { unsigned handleTypes; } info = {types}, *export_info = types ? &info : NULL;
+    struct dedicated { int buffer; } dedicated = {buffer}, *dedicate_info = buffer >= 0 ? &dedicated : NULL;
+    unsigned alloc_flags = 0;
+    /* exports */
+    return alloc_flags;
+}
+
+static unsigned turnip_cache(unsigned flags, unsigned msm_flags)
+{
     /* Turnip */
     return msm_flags;
+}
+
+static unsigned turnip(unsigned flags)
+{
+    return turnip_cache(flags, 0);
 }
 
 static unsigned freedreno(unsigned flags)
@@ -102,6 +127,18 @@ int main(void)
     /* A shared 352x352 BGRA surface is over the VidMm size threshold. */
     struct gem g = {352u * 352u * 4u, turnip(TU_BO_ALLOC_SHAREABLE)};
     assert(use_normal_gem(&ctx, &g, 0));
+    unsigned kmt = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
+    unsigned external = export_flags(kmt, 1);
+    assert(external == (TU_BO_ALLOC_SHAREABLE | TU_BO_ALLOC_EXTERNAL_BUFFER));
+    assert(export_flags(kmt, 0) == TU_BO_ALLOC_SHAREABLE);
+    assert(export_flags(kmt, -1) == TU_BO_ALLOC_SHAREABLE);
+    assert(export_flags(0, 1) == 0);
+    assert(export_flags(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, 1) == TU_BO_ALLOC_SHAREABLE);
+    assert(turnip_cache(export_flags(kmt, 0), MSM_BO_WC) == MSM_BO_WC);
+    assert(turnip_cache(external, MSM_BO_CACHED) == MSM_BO_CACHED);
+    g.flags = turnip_cache(external, MSM_BO_WC);
+    assert(g.flags == (MSM_BO_WC | TOPAZGPU_GEM_F_EXTERNAL_WC));
+    assert(use_normal_gem(&ctx, &g, 0));
     g.flags = freedreno(FD_BO_SHARED);
     assert(use_normal_gem(&ctx, &g, 0));
     g.flags = freedreno(FD_BO_SCANOUT);
@@ -139,7 +176,7 @@ int main(void)
         fd_wddm_set_no_vidmm_hint(0);
         assert(tls_no_vidmm_hint == 0);
     }
-    puts("PASS: private VidMm and shareable GEM lifetime policy");
+    puts("PASS: private VidMm, shared images and dedicated KMT DMA buffers");
     return 0;
 }
 """

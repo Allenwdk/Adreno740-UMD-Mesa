@@ -105,6 +105,7 @@ struct topazgpu_escape {
 #define TOPAZGPU_ALLOC_F_PRESENT 0x4
 #define TOPAZGPU_ALLOC_F_VIDMM_BO 0x8
 #define TOPAZGPU_GEM_F_VIDMM_SHELL 0x40000000u
+#define TOPAZGPU_GEM_F_EXTERNAL_WC 0x20000000u /* Dedicated, noncoherent DMA buffer */
 
 struct topazgpu_alloc {
    unsigned magic;
