@@ -257,8 +257,10 @@ static struct fd_wddm_lock_entry *g_vidmm_locks[FD_WDDM_VIDMM_LOCK_BUCKETS];
 
 #ifdef _MSC_VER
 static __declspec(thread) int tls_scanout_hint = 0;
+static __declspec(thread) int tls_no_vidmm_hint = 0;
 #else
 static __thread int tls_scanout_hint = 0;
+static __thread int tls_no_vidmm_hint = 0;
 #endif
 
 typedef void (*fd_wddm_cleanup_fn)(void *ctx);
@@ -683,8 +685,9 @@ fd_wddm_vidmm_evict_idle_locked(struct fd_wddm_kmt_ctx *k, uint64_t min_idle_ms,
                continue;
             if (min_idle_ms > 0ULL && vb->size < (256ULL * 1024ULL))
                continue;
-            if (min_idle_ms > 0ULL && now_ms >= vb->lastUsedMs &&
-                (now_ms - vb->lastUsedMs) < min_idle_ms)
+            uint64_t last_used = __atomic_load_n(&vb->lastUsedMs, __ATOMIC_RELAXED);
+            if (min_idle_ms > 0ULL && now_ms >= last_used &&
+                (now_ms - last_used) < min_idle_ms)
                continue;
             batch[cnt] = vb->hAlloc;
             batch_bos[cnt] = vb;
@@ -758,36 +761,68 @@ fd_wddm_vidmm_trim_cb(A740_D3DKMT_TRIMNOTIFICATION *tn)
    ReleaseSRWLockExclusive(&k->residencyLock);
 }
 
+/* A successful MakeResident owns a reference even if the subsequent CPU
+ * wait fails. If Evict also fails, retain both the reference and the fence
+ * so the next access retries the wait without acquiring a second reference. */
 static bool
-fd_wddm_vidmm_make_resident_one_locked(struct fd_wddm_kmt_ctx *k, struct fd_wddm_vidmm_bo *vb, bool force)
+fd_wddm_vidmm_acquire_locked(struct fd_wddm_kmt_ctx *k, const D3DKMT_HANDLE *handles,
+                             struct fd_wddm_vidmm_bo *const *bos, uint32_t count)
 {
-   if (!k || !vb || !vb->hAlloc)
-      return false;
-   if (vb->resident && !force)
-      return true;
-   D3DKMT_HANDLE h = vb->hAlloc;
    A740_D3DDDI_MAKERESIDENT mr;
    memset(&mr, 0, sizeof(mr));
    mr.hPagingQueue = k->hPagingQueue;
-   mr.NumAllocations = 1u;
-   mr.AllocationList = &h;
-   NTSTATUS st = k->pfnMakeResident(&mr);
-   if (!NT_SUCCESS(st) && st != (NTSTATUS)0x00000103L /* STATUS_PENDING */)
+   mr.NumAllocations = count;
+   mr.AllocationList = handles;
+   if (!NT_SUCCESS(k->pfnMakeResident(&mr)))
       return false;
-   uint64_t waitVal = mr.PagingFenceValue > vb->mapFence ? mr.PagingFenceValue : vb->mapFence;
-   if (!fd_wddm_vidmm_wait_fence(k, waitVal))
-      return false;
-   vb->mapFence = 0ULL;
-   vb->resident = 1u;
-   vb->lastUsedMs = GetTickCount64();
+
+   uint64_t fence = mr.PagingFenceValue;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (bos[i]->mapFence > fence)
+         fence = bos[i]->mapFence;
+   }
+   bool ready = fd_wddm_vidmm_wait_fence(k, fence);
+   if (!ready) {
+      A740_D3DKMT_EVICT ev;
+      memset(&ev, 0, sizeof(ev));
+      ev.hDevice = k->hDevice;
+      ev.NumAllocations = count;
+      ev.AllocationList = handles;
+      if (NT_SUCCESS(k->pfnEvict(&ev)))
+         return false;
+   }
+   for (uint32_t i = 0; i < count; ++i) {
+      bos[i]->mapFence = ready ? 0ULL : fence;
+      bos[i]->resident = 1u;
+   }
    fd_wddm_vidmm_ensure_idle_timer(k);
+   return ready;
+}
+
+static bool
+fd_wddm_vidmm_ready_locked(struct fd_wddm_kmt_ctx *k, struct fd_wddm_vidmm_bo *vb)
+{
+   if (!fd_wddm_vidmm_wait_fence(k, vb->mapFence))
+      return false;
+   vb->mapFence = 0;
    return true;
+}
+
+static bool
+fd_wddm_vidmm_make_resident_one_locked(struct fd_wddm_kmt_ctx *k, struct fd_wddm_vidmm_bo *vb)
+{
+   if (!k || !vb || !vb->hAlloc)
+      return false;
+   __atomic_store_n(&vb->lastUsedMs, GetTickCount64(), __ATOMIC_RELAXED);
+   if (vb->resident)
+      return fd_wddm_vidmm_ready_locked(k, vb);
+   return fd_wddm_vidmm_acquire_locked(k, &vb->hAlloc, &vb, 1u);
 }
 
 static bool
 fd_wddm_vidmm_make_resident_submit_locked(struct fd_wddm_kmt_ctx *k,
                                           const struct drm_msm_gem_submit_bo *bos,
-                                          uint32_t nr_bos, bool force)
+                                          uint32_t nr_bos, bool is_retry)
 {
    if (!k || !bos || nr_bos == 0u)
       return true;
@@ -803,9 +838,9 @@ fd_wddm_vidmm_make_resident_submit_locked(struct fd_wddm_kmt_ctx *k,
          struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, h, false);
          if (!vb || !vb->hAlloc)
             continue;
-         vb->lastUsedMs = now_ms;
-         if (!vb->resident || force) {
-            /* Deduplicate inside the same batch */
+         __atomic_store_n(&vb->lastUsedMs, now_ms, __ATOMIC_RELAXED);
+         if (!vb->resident) {
+            /* Deduplicate inside the same batch; never double-MakeResident already-resident BOs! */
             bool dup = false;
             for (uint32_t d = 0u; d < cnt; d++) {
                if (batch[d] == vb->hAlloc) { dup = true; break; }
@@ -815,33 +850,22 @@ fd_wddm_vidmm_make_resident_submit_locked(struct fd_wddm_kmt_ctx *k,
                batch_bos[cnt] = vb;
                cnt++;
             }
+         } else if (vb->mapFence) {
+            if (!fd_wddm_vidmm_ready_locked(k, vb))
+               return false;
+            did_any = true;
          }
       }
-      if (cnt == 0u)
+      if (!cnt)
          break;
-      A740_D3DDDI_MAKERESIDENT mr;
-      memset(&mr, 0, sizeof(mr));
-      mr.hPagingQueue = k->hPagingQueue;
-      mr.NumAllocations = cnt;
-      mr.AllocationList = batch;
-      NTSTATUS st = k->pfnMakeResident(&mr);
-      if (!NT_SUCCESS(st) && st != (NTSTATUS)0x00000103L /* STATUS_PENDING */)
+      if (!fd_wddm_vidmm_acquire_locked(k, batch, batch_bos, cnt))
          return false;
-      uint64_t maxFence = mr.PagingFenceValue;
-      for (uint32_t j = 0u; j < cnt; j++) {
-         if (batch_bos[j]->mapFence > maxFence)
-            maxFence = batch_bos[j]->mapFence;
-      }
-      if (!fd_wddm_vidmm_wait_fence(k, maxFence))
-         return false;
-      for (uint32_t j = 0u; j < cnt; j++) {
-         batch_bos[j]->mapFence = 0ULL;
-         batch_bos[j]->resident = 1u;
-      }
       did_any = true;
    }
-   if (did_any)
-      fd_wddm_vidmm_ensure_idle_timer(k);
+   /* On a transient KMD paging conflict give the paging thread a chance
+    * to run. The escape loop bounds retries and never duplicates a ref. */
+   if (!did_any && is_retry)
+      SwitchToThread();
    return true;
 }
 
@@ -854,7 +878,8 @@ fd_wddm_vidmm_gem_new(int slot, struct fd_wddm_kmt_ctx *k, struct drm_msm_gem_ne
    /* A GEM name outlives the exporting KMT device. Its backing must follow
     * the KMD's last GEM reference, including DWM's imported reference. */
    if (!(gn->flags & MSM_BO_NO_SHARE) ||
-       (gn->flags & (MSM_BO_SCANOUT | TOPAZGPU_GEM_F_VIDMM_SHELL)) != 0u || tls_scanout_hint != 0)
+       (gn->flags & (MSM_BO_SCANOUT | TOPAZGPU_GEM_F_VIDMM_SHELL)) != 0u ||
+       tls_scanout_hint != 0 || tls_no_vidmm_hint != 0)
       return 1;
    if (gn->size < k->vidmmMinBytes || gn->size > 0x20000000ULL)
       return 1;
@@ -880,7 +905,7 @@ fd_wddm_vidmm_gem_new(int slot, struct fd_wddm_kmt_ctx *k, struct drm_msm_gem_ne
       return 1;
 
    if ((req.flags & TOPAZGPU_GEM_F_VIDMM_SHELL) == 0u) {
-      /* KMD fulfilled this as a ready WC scanout BO directly (no VidMm needed!) */
+      /* Compositor and scanout buffers already have KMD backing. */
       gn->handle = req.handle;
       AcquireSRWLockExclusive(&fds[slot].bo_meta_lock);
       if (fds[slot].bo_size_kb && fds[slot].bo_madv_sent) {
@@ -966,7 +991,7 @@ fd_wddm_vidmm_gem_new(int slot, struct fd_wddm_kmt_ctx *k, struct drm_msm_gem_ne
    vb->size = aligned;
    vb->lockPtr = NULL;
    vb->lockCount = 0u;
-   vb->lastUsedMs = GetTickCount64();
+   __atomic_store_n(&vb->lastUsedMs, GetTickCount64(), __ATOMIC_RELAXED);
    vb->resident = 0u;
    vb->pinned = 0u;
    ReleaseSRWLockExclusive(&k->residencyLock);
@@ -1713,21 +1738,26 @@ esc(int fd, unsigned nr, void *data, unsigned size)
       if (k->vidmmReady && vb_req->nr_ops > 0u && vb_req->ops != 0ULL) {
          const struct fd_wddm_vm_bind_op_wire *ops_arr =
             (const struct fd_wddm_vm_bind_op_wire *)(uintptr_t)vb_req->ops;
+         bool bind_ok = true;
          AcquireSRWLockExclusive(&k->residencyLock);
          for (uint32_t oi = 0u; oi < vb_req->nr_ops; oi++) {
             if (ops_arr[oi].op == FD_WDDM_VM_BIND_OP_MAP && ops_arr[oi].handle > 0u) {
                struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, ops_arr[oi].handle, false);
                if (vb && vb->hAlloc) {
-                  if (!fd_wddm_vidmm_make_resident_one_locked(k, vb, false)) {
-                     ReleaseSRWLockExclusive(&k->residencyLock);
-                     fd_wddm_slot_release(i);
-                     return -ENOMEM;
+                  if (fd_wddm_vidmm_make_resident_one_locked(k, vb)) {
+                     vb->pinned = 1u;
+                  } else {
+                     bind_ok = false;
+                     break;
                   }
-                  vb->pinned = 1u;
                }
             }
          }
          ReleaseSRWLockExclusive(&k->residencyLock);
+         if (!bind_ok) {
+            fd_wddm_slot_release(i);
+            return -ENOMEM;
+         }
       }
    }
 
@@ -1890,7 +1920,7 @@ esc(int fd, unsigned nr, void *data, unsigned size)
                struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, bos[bi].handle, false);
                if (vb && vb->hAlloc) {
                   __atomic_store_n(&vb->lastUsedMs, now_ms, __ATOMIC_RELAXED);
-                  if (!vb->resident) {
+                  if (!vb->resident || vb->mapFence) {
                      need_res = true;
                      break;
                   }
@@ -2101,6 +2131,16 @@ fd_wddm_set_scanout_hint(int fd, int enable)
    (void)esc(use_fd, TOPAZGPU_NR_SCANOUT_HINT, &en, (unsigned)sizeof(en));
    if (tmp_fd >= 0)
       fd_wddm_close(tmp_fd);
+}
+
+void
+fd_wddm_set_no_vidmm_hint(int enable)
+{
+   if (enable) {
+      tls_no_vidmm_hint++;
+   } else if (tls_no_vidmm_hint > 0) {
+      tls_no_vidmm_hint--;
+   }
 }
 
 _Static_assert(sizeof(struct topazgpu_wait_scanout_idle_v2) == 32, "scanout v2 wire size");
@@ -2471,9 +2511,9 @@ mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset)
                   is_vidmm = true;
                   if (vb->lockPtr) {
                      vb->lockCount++;
-                     vb->lastUsedMs = GetTickCount64();
+                     __atomic_store_n(&vb->lastUsedMs, GetTickCount64(), __ATOMIC_RELAXED);
                      mapped = vb->lockPtr;
-                  } else if (fd_wddm_vidmm_make_resident_one_locked(k, vb, false)) {
+                  } else if (fd_wddm_vidmm_make_resident_one_locked(k, vb)) {
                      A740_D3DKMT_LOCK2 lk;
                      memset(&lk, 0, sizeof(lk));
                      lk.hDevice = k->hDevice;
@@ -2481,7 +2521,7 @@ mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset)
                      if (NT_SUCCESS(k->pfnLock2(&lk)) && lk.pData != NULL) {
                         vb->lockPtr = lk.pData;
                         vb->lockCount = 1u;
-                        vb->lastUsedMs = GetTickCount64();
+                        __atomic_store_n(&vb->lastUsedMs, GetTickCount64(), __ATOMIC_RELAXED);
                         fd_wddm_lock_table_add(lk.pData, fd, (uint32_t)h64, vb->hAlloc);
                         mapped = lk.pData;
                      }
@@ -2533,7 +2573,7 @@ munmap(void *addr, size_t length)
                struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, match_handle, false);
                if (vb && vb->hAlloc && vb->lockPtr == addr) {
                   handled = true;
-                  vb->lastUsedMs = GetTickCount64();
+                  __atomic_store_n(&vb->lastUsedMs, GetTickCount64(), __ATOMIC_RELAXED);
                   if (vb->lockCount > 1u) {
                      vb->lockCount--;
                   } else {
