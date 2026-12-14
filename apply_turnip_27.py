@@ -3333,6 +3333,26 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
     )
     replace_once(
         tu_msm_cc,
+        "   uint32_t gem_handle;\n"
+        "   int ret = msm_common_gem_new(dev->fd, size, msm_flags, &gem_handle);\n",
+        "   uint32_t gem_handle;\n"
+        "#ifdef FD_WDDM\n"
+        "   /* Keep shareable / cross-process BOs on stable KMD GEM backing (bypassing\n"
+        "    * per-process pageable VidMm shells without forcing WC scanout memory) so\n"
+        "    * producer GEM_CLOSE can never rip backing pages from DWM or consumers. */\n"
+        "   bool wddm_no_vidmm = (flags & (TU_BO_ALLOC_SHAREABLE | TU_BO_ALLOC_IMPLICIT_SYNC)) != 0;\n"
+        "   if (wddm_no_vidmm)\n"
+        "      fd_wddm_set_no_vidmm_hint(1);\n"
+        "#endif\n"
+        "   int ret = msm_common_gem_new(dev->fd, size, msm_flags, &gem_handle);\n"
+        "#ifdef FD_WDDM\n"
+        "   if (wddm_no_vidmm)\n"
+        "      fd_wddm_set_no_vidmm_hint(0);\n"
+        "#endif\n",
+        "src/freedreno/vulkan/tu_knl_drm_msm.cc: bypass VidMm shell for shareable/cross-process BOs",
+    )
+    replace_once(
+        tu_msm_cc,
         "   out_vma->msm.size = size;\n\n"
         "   result = tu_allocate_iova(dev, 0, size, align, client_iova, bo_flags,\n"
         "                             &out_vma->msm.iova);\n\n"
