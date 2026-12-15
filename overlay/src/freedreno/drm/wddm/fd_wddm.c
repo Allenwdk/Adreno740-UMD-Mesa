@@ -1730,36 +1730,8 @@ esc(int fd, unsigned nr, void *data, unsigned size)
       }
    }
 
-   /* WDDM 2.7 VidMm BO intercept for DRM_MSM_VM_BIND: pin & make resident any sparse-mapped BO */
-   if (nr == DRM_COMMAND_BASE + DRM_MSM_VM_BIND && fn == fd_wddm_kmt_escape &&
-       size >= sizeof(struct fd_wddm_vm_bind_wire) && data) {
-      struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
-      const struct fd_wddm_vm_bind_wire *vb_req = (const struct fd_wddm_vm_bind_wire *)data;
-      if (k->vidmmReady && vb_req->nr_ops > 0u && vb_req->ops != 0ULL) {
-         const struct fd_wddm_vm_bind_op_wire *ops_arr =
-            (const struct fd_wddm_vm_bind_op_wire *)(uintptr_t)vb_req->ops;
-         bool bind_ok = true;
-         AcquireSRWLockExclusive(&k->residencyLock);
-         for (uint32_t oi = 0u; oi < vb_req->nr_ops; oi++) {
-            if (ops_arr[oi].op == FD_WDDM_VM_BIND_OP_MAP && ops_arr[oi].handle > 0u) {
-               struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, ops_arr[oi].handle, false);
-               if (vb && vb->hAlloc) {
-                  if (fd_wddm_vidmm_make_resident_one_locked(k, vb)) {
-                     vb->pinned = 1u;
-                  } else {
-                     bind_ok = false;
-                     break;
-                  }
-               }
-            }
-         }
-         ReleaseSRWLockExclusive(&k->residencyLock);
-         if (!bind_ok) {
-            fd_wddm_slot_release(i);
-            return -ENOMEM;
-         }
-      }
-   }
+   /* DRM_MSM_VM_BIND residency + retry is handled around the escape dispatch below so
+    * residencyLock stays held across MakeResident and KMD VM_BIND (matching GEM_SUBMIT). */
 
    if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_MADVISE && size >= sizeof(struct drm_msm_gem_madvise)) {
       struct drm_msm_gem_madvise *ma = (struct drm_msm_gem_madvise *)data;
@@ -1948,6 +1920,50 @@ esc(int fd, unsigned nr, void *data, unsigned size)
          else
             ReleaseSRWLockShared(&k->residencyLock);
          if (ret == 0 && pkt.e.ret == -11 /* -EAGAIN: OS-evicted VidMm BO */ && attempt < 2) {
+            if (size && data)
+               memcpy(pkt.e.data, data, size);
+            continue;
+         }
+         break;
+      }
+   } else if (nr == DRM_COMMAND_BASE + DRM_MSM_VM_BIND && fn == fd_wddm_kmt_escape &&
+              ((struct fd_wddm_kmt_ctx *)ctx)->vidmmReady &&
+              size >= sizeof(struct fd_wddm_vm_bind_wire) && data) {
+      struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+      const struct fd_wddm_vm_bind_wire *vb_req = (const struct fd_wddm_vm_bind_wire *)data;
+      const struct fd_wddm_vm_bind_op_wire *ops_arr =
+         (vb_req->nr_ops > 0u && vb_req->ops != 0ULL)
+         ? (const struct fd_wddm_vm_bind_op_wire *)(uintptr_t)vb_req->ops : NULL;
+      for (int attempt = 0; attempt < 3; attempt++) {
+         bool bind_ok = true;
+         AcquireSRWLockExclusive(&k->residencyLock);
+         if (ops_arr) {
+            for (uint32_t oi = 0u; oi < vb_req->nr_ops; oi++) {
+               if (ops_arr[oi].op == FD_WDDM_VM_BIND_OP_MAP && ops_arr[oi].handle > 0u) {
+                  struct fd_wddm_vidmm_bo *vb = fd_wddm_vidmm_get(k, ops_arr[oi].handle, false);
+                  if (vb && vb->hAlloc) {
+                     if (attempt > 0)
+                        vb->resident = 0u;
+                     if (fd_wddm_vidmm_make_resident_one_locked(k, vb)) {
+                        vb->pinned = 1u;
+                     } else {
+                        bind_ok = false;
+                        break;
+                     }
+                  }
+               }
+            }
+         }
+         if (!bind_ok) {
+            ReleaseSRWLockExclusive(&k->residencyLock);
+            ret = 0;
+            pkt.e.ret = -ENOMEM;
+            break;
+         }
+         pkt.e.ret = 0;
+         ret = fn(ctx, &pkt.e, sizeof(pkt.e));
+         ReleaseSRWLockExclusive(&k->residencyLock);
+         if (ret == 0 && pkt.e.ret == -11 /* -EAGAIN: OS-evicted/paging VidMm BO */ && attempt < 2) {
             if (size && data)
                memcpy(pkt.e.data, data, size);
             continue;
